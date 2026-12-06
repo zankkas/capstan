@@ -1,0 +1,511 @@
+From 0043bcee7c03d53913efa02d6852245a639fa8a9 Mon Sep 17 00:00:00 2001
+From: capstan <noreply@localhost>
+Date: Sun, 6 Dec 2026 14:15:05 +0100
+Subject: [PATCH] feat(backend): OpenCode-Go provider and device provider/role
+ table
+
+---
+ apps/dpi-backend/src/config.ts                |  14 +-
+ apps/dpi-backend/src/model-catalog.ts         |  33 ++++
+ apps/dpi-backend/src/providers.ts             | 172 ++++++++++++++++++
+ .../tests/opencode-routing.test.ts            |  78 ++++++++
+ apps/dpi-backend/tests/provider-table.test.ts | 150 +++++++++++++++
+ 5 files changed, 445 insertions(+), 2 deletions(-)
+ create mode 100644 apps/dpi-backend/src/providers.ts
+ create mode 100644 apps/dpi-backend/tests/opencode-routing.test.ts
+ create mode 100644 apps/dpi-backend/tests/provider-table.test.ts
+
+diff --git a/apps/dpi-backend/src/config.ts b/apps/dpi-backend/src/config.ts
+index f5036a6..f9d4be8 100644
+--- a/apps/dpi-backend/src/config.ts
++++ b/apps/dpi-backend/src/config.ts
+@@ -13,7 +13,9 @@ export interface BackendConfig {
+   envFile: string;
+   dataDir: string;
+   startDirs: string[];
+-  provider: "openrouter" | "faux";
++  provider: "openrouter" | "opencode-go" | "faux";
++  /** Provider table + role map. An absent file means the built-in providers are all there is. */
++  providersFile: string;
+   token: string;
+ }
+ 
+@@ -41,7 +43,15 @@ export function loadConfig(argv = process.argv.slice(2), env = process.env): Bac
+       .split(":")
+       .filter(Boolean)
+       .map((p) => resolve(expand(p))),
+-    provider: (env.DPI_PROVIDER ?? "openrouter") === "faux" ? "faux" : "openrouter",
++    // Unknown values stay on OpenRouter; "opencode-go" adds the OpenCode provider (requires OPENCODE_API_KEY).
++    provider:
++      (env.DPI_PROVIDER ?? "openrouter") === "faux"
++        ? "faux"
++        : (env.DPI_PROVIDER ?? "openrouter") === "opencode-go"
++          ? "opencode-go"
++          : "openrouter",
++    // Sidecar table: providers the engine may talk to, plus the role → concrete-model map.
++    providersFile: expand(env.DPI_PROVIDERS_FILE ?? join(home, "providers.json")),
+     token: env.DPI_TOKEN ?? "",
+   };
+   if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65535)
+diff --git a/apps/dpi-backend/src/model-catalog.ts b/apps/dpi-backend/src/model-catalog.ts
+index 1eeab5a..bea873b 100644
+--- a/apps/dpi-backend/src/model-catalog.ts
++++ b/apps/dpi-backend/src/model-catalog.ts
+@@ -178,3 +178,36 @@ export const curatedModels = [
+   },
+ ] as const;
+ export const defaultModelId = "anthropic/claude-sonnet-5.5";
++
++// OpenCode Go pinned models (L1/L2 volume phases — judgement tiers stay on OpenRouter).
++// Verified live against https://opencode.ai/zen/go/v1 on 2026-10-31; ids must also exist in the
++// pi-ai pinned catalog or the engine cannot resolve them (minimax-m3.1-flash is live upstream but
++// missing from the pinned data, so the cheaper live fallback is not offered yet).
++// Context, reasoning and cost come from the pi-ai catalog at runtime.
++export const curatedOpencodeModels = [
++  {
++    id: "glm-5.3-flash",
++    name: "GLM 5.3 Flash",
++    tier: "A",
++    icon: "zai.png",
++  },
++  {
++    id: "deepseek-v4.1-flash",
++    name: "DeepSeek V4.1 Flash",
++    tier: "A",
++    icon: "deepseek.png",
++  },
++  {
++    id: "mimo-v2.6-pro",
++    name: "Mimo V2.6 Pro",
++    tier: "A",
++    icon: "xiaomi.png",
++  },
++  {
++    id: "qwen3.8-flash",
++    name: "Qwen3.8 Flash",
++    tier: "B",
++    icon: "qwen.png",
++  },
++] as const;
++export const defaultOpencodeModelId = "glm-5.3-flash";
+diff --git a/apps/dpi-backend/src/providers.ts b/apps/dpi-backend/src/providers.ts
+new file mode 100644
+index 0000000..517c68a
+--- /dev/null
++++ b/apps/dpi-backend/src/providers.ts
+@@ -0,0 +1,172 @@
++// Provider table — the seam that lets a device name its providers without a code change.
++//
++// Device config names the providers the engine can talk to and the roles a phase may pin.
++// Adding a provider is a row here, not a code change: every entry is built with pi-ai's
++// public `createProvider` + wire adapters, the same primitives the built-in provider modules
++// use. The table is strictly additive — `openrouter` and `opencode-go` keep their curated
++// catalogues and validation in store.ts, and an absent file means today's behaviour.
++//
++// File: `~/.dpi/providers.json` (override with DPI_PROVIDERS_FILE). See
++// The contract is the shape below: one table, one role map, no credentials in it.
++import { existsSync, readFileSync } from "node:fs";
++import { createProvider } from "@earendil-works/pi-ai/models";
++import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
++import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
++
++/** A concrete model: either written literally or resolved from a role name. */
++export interface RoleRef {
++  provider: string;
++  modelId: string;
++}
++
++export interface TableModel {
++  id: string;
++  name?: string;
++  tier?: string;
++  icon?: string;
++  contextWindow?: number;
++  maxTokens?: number;
++  reasoning?: boolean;
++  /** Modalities the model accepts; defaults to text only. */
++  input?: Array<"text" | "image">;
++  cost?: { input: number; output: number };
++}
++
++export interface ProviderEntry {
++  /** Vendor endpoint root, e.g. https://api.groq.com/openai/v1 */
++  baseUrl?: string;
++  /** Env var holding the key. Missing/empty ⇒ the provider is skipped with one warning. */
++  apiKeyEnv?: string;
++  /** Wire protocols this provider speaks; first entry is the default for its models. */
++  wire?: Array<"openai-completions" | "anthropic-messages">;
++  /** Accept any model id the provider serves instead of checking a catalogue. */
++  anyModel?: boolean;
++  /** Static model list, so GET /v1/device can show it without live discovery. */
++  models?: TableModel[];
++  headers?: Record<string, string>;
++}
++
++export interface ProviderTable {
++  providers: Record<string, ProviderEntry>;
++  roles: Record<string, RoleRef>;
++}
++
++/** Providers the engine implements in code; a table row may override their endpoint only. */
++export const BUILTIN_PROVIDERS = new Set(["openrouter", "opencode-go", "faux"]);
++
++const WIRES = {
++  "openai-completions": openAICompletionsApi,
++  "anthropic-messages": anthropicMessagesApi,
++} as const;
++
++/**
++ * API-key auth for a table provider. pi-ai's `envApiKeyAuth` lives behind a subpath the
++ * package does not export, so the same contract is implemented here: stored credential
++ * wins, otherwise the named env var.
++ */
++function envKeyAuth(name: string, envVar: string) {
++  return {
++    name,
++    resolve: async ({ ctx, credential, signal }: any) => {
++      signal.throwIfAborted();
++      if (credential?.key)
++        return { auth: { apiKey: credential.key }, env: credential.env, source: "stored credential" };
++      const value = await ctx.env(envVar);
++      signal.throwIfAborted();
++      return value ? { auth: { apiKey: value }, source: envVar } : undefined;
++    },
++  };
++}
++
++/** Read and validate the table. Absent or unparsable ⇒ undefined (caller keeps today's behaviour). */
++export function loadProviderTable(path: string): ProviderTable | undefined {
++  if (!path || !existsSync(path)) return undefined;
++  try {
++    const raw = JSON.parse(readFileSync(path, "utf8"));
++    const providers: Record<string, ProviderEntry> = {};
++    for (const [id, entry] of Object.entries(raw?.providers ?? {})) {
++      if (!id || BUILTIN_PROVIDERS.has(id)) continue;
++      if (!entry || typeof entry !== "object") continue;
++      providers[id] = entry as ProviderEntry;
++    }
++    const roles: Record<string, RoleRef> = {};
++    for (const [name, ref] of Object.entries(raw?.roles ?? {})) {
++      const r = ref as RoleRef;
++      if (name && r && typeof r.provider === "string" && typeof r.modelId === "string")
++        roles[name] = { provider: r.provider, modelId: r.modelId };
++    }
++    return { providers, roles };
++  } catch (e) {
++    console.error(`[dpi-backend] ${path} is not readable JSON; ignoring the provider table:`, String(e));
++    return undefined;
++  }
++}
++
++/** Build pi-ai models for a table entry, satisfying the Model contract with table defaults. */
++function tableModels(id: string, entry: ProviderEntry) {
++  const api = (entry.wire?.[0] ?? "openai-completions") as keyof typeof WIRES;
++  return (entry.models ?? []).map((m) => ({
++    type: "chat" as const,
++    id: m.id,
++    name: m.name ?? m.id,
++    provider: id,
++    api,
++    // A table model inherits the provider's endpoint unless the entry overrides it.
++    ...(entry.baseUrl ? { baseUrl: entry.baseUrl } : {}),
++    contextWindow: m.contextWindow ?? 128000,
++    maxTokens: m.maxTokens ?? 8192,
++    reasoning: m.reasoning ?? false,
++    input: (m.input ?? ["text"]) as any,
++    cost: {
++      input: m.cost?.input ?? 0,
++      output: m.cost?.output ?? 0,
++      cacheRead: 0,
++      cacheWrite: 0,
++    },
++  }));
++}
++
++/** Build one provider from a table entry, or undefined when its key is not configured. */
++export function buildProvider(id: string, entry: ProviderEntry) {
++  if (entry.apiKeyEnv && !process.env[entry.apiKeyEnv]) {
++    console.error(
++      `[dpi-backend] provider "${id}" in the provider table needs ${entry.apiKeyEnv}, which is not set; ` +
++        "skipping it. Roles that point at it will be rejected, never silently downgraded.",
++    );
++    return undefined;
++  }
++  const wires = entry.wire?.length ? entry.wire : (["openai-completions"] as const);
++  const api: Record<string, unknown> = {};
++  for (const wire of wires) {
++    const make = WIRES[wire];
++    if (make) api[wire] = make();
++  }
++  try {
++    return createProvider({
++      id,
++      name: id,
++      ...(entry.baseUrl ? { baseUrl: entry.baseUrl } : {}),
++      ...(entry.headers ? { headers: entry.headers } : {}),
++      auth: {
++        apiKey: entry.apiKeyEnv
++          ? envKeyAuth(`${id} API key`, entry.apiKeyEnv)
++          : envKeyAuth(`${id} (keyless)`, `DPI_${id.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`),
++      },
++      models: tableModels(id, entry),
++      api,
++    } as any) as ReturnType<typeof createProvider>;
++  } catch (e) {
++    console.error(`[dpi-backend] provider table entry "${id}" could not be built; skipping it:`, String(e));
++    return undefined;
++  }
++}
++
++/** Resolve a role name to its concrete ref. */
++export function roleRef(table: ProviderTable | undefined, name: string): RoleRef | undefined {
++  return table?.roles?.[name];
++}
++
++/** True when this provider accepts any model id it serves (no catalogue check). */
++export function allowsAnyModel(table: ProviderTable | undefined, provider: string): boolean {
++  return !!table?.providers?.[provider]?.anyModel;
++}
+diff --git a/apps/dpi-backend/tests/opencode-routing.test.ts b/apps/dpi-backend/tests/opencode-routing.test.ts
+new file mode 100644
+index 0000000..28d41eb
+--- /dev/null
++++ b/apps/dpi-backend/tests/opencode-routing.test.ts
+@@ -0,0 +1,78 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { tempStore } from "./helpers.js";
++
++test("opencode-go: a missing key keeps the device OpenRouter-only, and opencode refs route back to opencode only when registered", async () => {
++  const savedKey = process.env.OPENCODE_API_KEY;
++  delete process.env.OPENCODE_API_KEY;
++  try {
++    const t = await tempStore("opencode-go");
++    const store = await t.open();
++    try {
++      // Without OPENCODE_API_KEY no OpenCode provider is registered: OpenRouter stays the only source.
++      assert.ok(store.deviceInfo().models.every((m) => m.provider === "openrouter"));
++      assert.equal(store.deviceInfo().defaultModel, "anthropic/claude-sonnet-5.5");
++      assert.throws(
++        () => store.validateModel({ provider: "opencode-go", modelId: "glm-5.3-flash" }),
++        /Unknown model/,
++      );
++      // A stored opencode ref with no provider on the device routes to the OpenRouter default, not to a lie.
++      assert.deepEqual(store.routedModel({ provider: "opencode-go", modelId: "glm-5.3-flash" }), {
++        provider: "openrouter",
++        modelId: "anthropic/claude-sonnet-5.5",
++      });
++    } finally {
++      await store.close();
++      await t.cleanup();
++    }
++  } finally {
++    if (savedKey !== undefined) process.env.OPENCODE_API_KEY = savedKey;
++  }
++});
++
++test("opencode-go: a key registers the provider, the device lists both catalogs, and valid refs survive routing", async () => {
++  const savedKey = process.env.OPENCODE_API_KEY;
++  const savedOrKey = process.env.OPENROUTER_API_KEY;
++  process.env.OPENCODE_API_KEY = "0.test-registration-key-not-real";
++  // A placeholder OpenRouter key keeps its catalog listed without any network use.
++  process.env.OPENROUTER_API_KEY ||= "sk-or-test-registration-key-not-real";
++  try {
++    const t = await tempStore("opencode-go");
++    const store = await t.open();
++    try {
++      const device = store.deviceInfo();
++      assert.equal(device.defaultModel, "glm-5.3-flash");
++      const oc = device.models.filter((m) => m.provider === "opencode-go").map((m) => m.id);
++      const or = device.models.filter((m) => m.provider === "openrouter").map((m) => m.id);
++      assert.ok(oc.includes("glm-5.3-flash") && oc.includes("deepseek-v4.1-flash") && oc.includes("mimo-v2.6-pro"), `opencode listing: ${oc}`);
++      assert.ok(or.includes("anthropic/claude-sonnet-5.5"), `openrouter listing: ${or}`);
++
++      // Unknown or catalog-absent opencode ids are still rejected at the API surface
++      // (minimax-m3.1-flash is live upstream but absent from the pinned pi-ai catalog).
++      assert.throws(
++        () => store.validateModel({ provider: "opencode-go", modelId: "minimax-m3.1-flash" }),
++        /Unknown model/,
++      );
++      // Valid refs survive the routing round-trip that recovers a session from its row.
++      assert.deepEqual(store.routedModel({ provider: "opencode-go", modelId: "deepseek-v4.1-flash" }), {
++        provider: "opencode-go",
++        modelId: "deepseek-v4.1-flash",
++      });
++      // The ref that reaches the stream is the OpenCode catalog's own.
++      assert.ok(store.validateModel({ provider: "opencode-go", modelId: "mimo-v2.6-pro" }));
++      // An unknown openrouter ref still falls back to the OpenRouter default.
++      assert.deepEqual(store.routedModel({ provider: "openrouter", modelId: "vendor/not-a-model" }), {
++        provider: "openrouter",
++        modelId: "anthropic/claude-sonnet-5.5",
++      });
++    } finally {
++      await store.close();
++      await t.cleanup();
++    }
++  } finally {
++    if (savedKey !== undefined) process.env.OPENCODE_API_KEY = savedKey;
++    else delete process.env.OPENCODE_API_KEY;
++    if (savedOrKey !== undefined) process.env.OPENROUTER_API_KEY = savedOrKey;
++    else delete process.env.OPENROUTER_API_KEY;
++  }
++});
+diff --git a/apps/dpi-backend/tests/provider-table.test.ts b/apps/dpi-backend/tests/provider-table.test.ts
+new file mode 100644
+index 0000000..14fa081
+--- /dev/null
++++ b/apps/dpi-backend/tests/provider-table.test.ts
+@@ -0,0 +1,150 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtemp, rm, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { Store } from "../src/store.js";
++import {
++  allowsAnyModel,
++  buildProvider,
++  loadProviderTable,
++  roleRef,
++} from "../src/providers.js";
++
++async function tempTable(json: unknown) {
++  const dir = await mkdtemp(join(tmpdir(), "dpi-table-"));
++  const file = join(dir, "providers.json");
++  await writeFile(file, typeof json === "string" ? json : JSON.stringify(json));
++  return { dir, file, cleanup: () => rm(dir, { recursive: true, force: true }) };
++}
++
++async function fauxStore(providersFile?: string) {
++  const root = await mkdtemp(join(tmpdir(), "dpi-table-store-"));
++  const options = {
++    dataDir: join(root, "data"),
++    startDirs: [join(root, "work")],
++    name: "test",
++    provider: "faux" as const,
++    ...(providersFile ? { providersFile } : {}),
++  };
++  return { store: await Store.open(options), cleanup: () => rm(root, { recursive: true, force: true }) };
++}
++
++test("provider table: an absent file is not an error and registers nothing", async () => {
++  assert.equal(loadProviderTable(""), undefined);
++  assert.equal(loadProviderTable("/nonexistent/providers.json"), undefined);
++  const { store, cleanup } = await fauxStore("/nonexistent/providers.json");
++  try {
++    assert.equal(store.table, undefined);
++    assert.equal(allowsAnyModel(store.table, "groq"), false);
++    assert.equal(roleRef(store.table, "workhorse"), undefined);
++  } finally {
++    await store.close();
++    await cleanup();
++  }
++});
++
++test("provider table: parses entries and roles, ignores builtin ids and malformed roles", async () => {
++  const t = await tempTable({
++    providers: {
++      groq: { baseUrl: "https://api.groq.com/openai/v1", apiKeyEnv: "GROQ_API_KEY", anyModel: true },
++      openrouter: { baseUrl: "https://elsewhere.example/v1" },
++      opencode: { anyModel: true },
++      broken: "not-an-object",
++    },
++    roles: {
++      workhorse: { provider: "opencode-go", modelId: "deepseek-v4.1-flash" },
++      judge: { provider: "openrouter", modelId: "openai/gpt-6-luna" },
++      invalid: { provider: "openrouter" },
++    },
++  });
++  try {
++    const table = loadProviderTable(t.file)!;
++    assert.ok(table, "table loads");
++    assert.deepEqual(Object.keys(table.providers).sort(), ["groq", "opencode"]);
++    assert.equal(allowsAnyModel(table, "groq"), true);
++    assert.equal(allowsAnyModel(table, "opencode"), true);
++    assert.equal(allowsAnyModel(table, "nope"), false);
++    assert.deepEqual(roleRef(table, "workhorse"), { provider: "opencode-go", modelId: "deepseek-v4.1-flash" });
++    assert.equal(roleRef(table, "invalid"), undefined, "a role without a modelId is dropped");
++  } finally {
++    await t.cleanup();
++  }
++});
++
++test("provider table: unreadable JSON is ignored instead of failing the engine", async () => {
++  const t = await tempTable("{not json");
++  const saved = console.error;
++  console.error = () => {};
++  try {
++    assert.equal(loadProviderTable(t.file), undefined);
++  } finally {
++    console.error = saved;
++    await t.cleanup();
++  }
++});
++
++test("provider table: an entry whose key env is unset is skipped, and nothing is built for it", async () => {
++  const saved = console.error;
++  const messages: string[] = [];
++  console.error = (...args: unknown[]) => messages.push(args.join(" "));
++  try {
++    assert.equal(buildProvider("groq", { apiKeyEnv: "DEFINITELY_UNSET_KEY_FOR_TEST" }), undefined);
++    assert.match(messages.join("\n"), /DEFINITELY_UNSET_KEY_FOR_TEST/);
++    // A keyless entry builds a real provider from pi-ai primitives (no network at build time).
++    const built = buildProvider("local-compat", { baseUrl: "http://127.0.0.1:9999/v1", anyModel: true });
++    assert.ok(built, "keyless provider builds");
++    assert.equal((built as any).id, "local-compat");
++    assert.equal((built as any).baseUrl, "http://127.0.0.1:9999/v1");
++  } finally {
++    console.error = saved;
++  }
++});
++
++test("roles: a role name resolves to its concrete ref wherever a model ref is accepted", async () => {
++  const t = await tempTable({
++    roles: { workhorse: { provider: "faux", modelId: "echo" } },
++  });
++  const { store, cleanup } = await fauxStore(t.file);
++  try {
++    // The role name rides in either slot: modelId only, or the documented {provider:"role"} form.
++    assert.deepEqual(store.validateModel({ provider: "role", modelId: "workhorse" }), {
++      provider: "faux",
++      modelId: "echo",
++    });
++    assert.deepEqual(store.routedModel({ provider: "anything", modelId: "workhorse" }), {
++      provider: "faux",
++      modelId: "echo",
++    });
++    // An unknown name is still an unknown model — no silent fallback to a default.
++    assert.throws(() => store.validateModel({ provider: "role", modelId: "not-a-role" }), /Unknown model/);
++    assert.throws(() => store.validateModel({ provider: "role", modelId: "judge" }), /Unknown model/);
++  } finally {
++    await store.close();
++    await t.cleanup();
++    await cleanup();
++  }
++});
++
++test("roles: a role pointing at an unconfigured provider fails loudly instead of downgrading", async () => {
++  const t = await tempTable({
++    providers: { groq: { apiKeyEnv: "DEFINITELY_UNSET_KEY_FOR_TEST", anyModel: true } },
++    roles: { workhorse: { provider: "groq", modelId: "llama-3" } },
++  });
++  const saved = console.error;
++  console.error = () => {};
++  const { store, cleanup } = await fauxStore(t.file);
++  try {
++    assert.throws(() => store.validateModel({ provider: "role", modelId: "workhorse" }), /Unknown model/);
++    // And routing does not invent a provider either: an unregistered ref falls back to the default.
++    assert.deepEqual(store.routedModel({ provider: "groq", modelId: "llama-3" }), {
++      provider: "faux",
++      modelId: "echo",
++    });
++  } finally {
++    console.error = saved;
++    await store.close();
++    await t.cleanup();
++    await cleanup();
++  }
++});
+-- 
+2.56.1
+

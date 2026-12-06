@@ -1,0 +1,14 @@
+# capstan's one exception, stated rather than discovered.
+#
+# A test fixture has to look like a secret or it tests nothing. That is the only
+# reason a path is allowlisted here, and `capstan secrets --scan --strict` ignores
+# this file and scans tests/ anyway.
+
+title = "capstan"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "test fixtures that need values shaped like secrets"
+paths = ['''tests/''']

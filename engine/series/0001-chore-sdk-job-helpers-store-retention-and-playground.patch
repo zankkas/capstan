@@ -1,0 +1,379 @@
+From 710e1e05d7e74ba53682a173662340079ad0c915 Mon Sep 17 00:00:00 2001
+From: capstan <noreply@localhost>
+Date: Sun, 6 Dec 2026 14:15:04 +0100
+Subject: [PATCH] chore: sdk job helpers, store retention, and playground
+ lockfile
+
+---
+ apps/dpi-backend/src/store.ts         | 131 +++++++++++++++++++++++---
+ apps/dpi-backend/tests/api.test.ts    |  14 ++-
+ apps/dpi-backend/tests/helpers.ts     |   5 +-
+ apps/dpi-playground/package-lock.json |   3 -
+ apps/dpi-sdk/src/jobs.ts              |  37 +++++++-
+ 5 files changed, 171 insertions(+), 19 deletions(-)
+
+diff --git a/apps/dpi-backend/src/store.ts b/apps/dpi-backend/src/store.ts
+index 313accd..d0e344c 100644
+--- a/apps/dpi-backend/src/store.ts
++++ b/apps/dpi-backend/src/store.ts
+@@ -39,7 +39,20 @@ import { randomUUID } from "node:crypto";
+ import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from "@earendil-works/chord/context";
+ import { createModels } from "@earendil-works/pi-ai/models";
+ import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+-import { curatedModels, defaultModelId } from "./model-catalog.js";
++import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
++import {
++  curatedModels,
++  curatedOpencodeModels,
++  defaultModelId,
++  defaultOpencodeModelId,
++} from "./model-catalog.js";
++import {
++  allowsAnyModel,
++  buildProvider,
++  loadProviderTable,
++  roleRef,
++  type ProviderTable,
++} from "./providers.js";
+ import { fauxModels, installFaux } from "./faux.js";
+ import {
+   Harness,
+@@ -90,7 +103,9 @@ export interface StoreOptions {
+   dataDir: string;
+   startDirs: string[];
+   name: string;
+-  provider: "openrouter" | "faux";
++  provider: "openrouter" | "opencode-go" | "faux";
++  /** Provider table + role map; absent means the built-in providers are all there is. */
++  providersFile?: string;
+ }
+ 
+ /** Agent documents a client may read or stream, by kind. */
+@@ -149,6 +164,8 @@ export class Store {
+   shared!: SharedState;
+   uid!: string;
+   modelList: ModelInfo[] = [];
++  /** Provider table + role map from the device sidecar; undefined when not configured. */
++  readonly table?: ProviderTable;
+   private unlockCatalog: () => void;
+   private unlockShared?: () => void;
+   private listeners = new Set<() => void>();
+@@ -177,6 +194,7 @@ export class Store {
+   }
+ 
+   private constructor(readonly options: StoreOptions) {
++    this.table = loadProviderTable(options.providersFile ?? "");
+     if (options.provider === "faux") installFaux(this.models);
+     else {
+       const provider = openrouterProvider();
+@@ -187,6 +205,20 @@ export class Store {
+         ...provider,
+         getModels: () => catalog.filter((m) => curatedModels.some((c) => c.id === m.id)),
+       });
++      if (options.provider === "opencode-go") {
++        if (!process.env.OPENCODE_API_KEY)
++          console.error(
++            "[dpi-backend] DPI_PROVIDER=opencode-go but OPENCODE_API_KEY is not set in the env file; " +
++              "OpenRouter stays the only provider until it is added.",
++          );
++        else this.models.setProvider(opencodeGoProvider());
++      }
++    }
++    // Provider table: additive rows built from pi-ai's public primitives, so a new vendor is
++    // config rather than a patch. Entries the engine hardcodes are skipped by the loader.
++    for (const [id, entry] of Object.entries(this.table?.providers ?? {})) {
++      const built = buildProvider(id, entry);
++      if (built) this.models.setProvider(built);
+     }
+     mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
+     this.unlockCatalog = lockFile(`${this.catalogPath}.lock`);
+@@ -264,7 +296,10 @@ export class Store {
+   }
+ 
+   private defaultModel() {
+-    return this.options.provider === "faux" ? fauxModels[0].id : defaultModelId;
++    if (this.options.provider === "faux") return fauxModels[0].id;
++    if (this.options.provider === "opencode-go" && this.models.getProvider("opencode-go"))
++      return defaultOpencodeModelId;
++    return defaultModelId;
+   }
+ 
+   private async loadModels(): Promise<ModelInfo[]> {
+@@ -280,7 +315,7 @@ export class Store {
+         cost: { input: 0, output: 0 },
+       }));
+     const available = await this.models.getAvailable("openrouter", { signal: AbortSignal.timeout(10000) });
+-    return curatedModels.flatMap((c) => {
++    const list: ModelInfo[] = curatedModels.flatMap((c) => {
+       const m = available.find((m) => m.id === c.id);
+       return m
+         ? [
+@@ -297,14 +332,77 @@ export class Store {
+           ]
+         : [];
+     });
++    if (this.options.provider === "opencode-go" && this.models.getProvider("opencode-go")) {
++      try {
++        const oc = await this.models.getAvailable("opencode-go", { signal: AbortSignal.timeout(10000) });
++        list.push(
++          ...curatedOpencodeModels.flatMap((c) => {
++            const m = oc.find((m) => m.id === c.id);
++            return m
++              ? [
++                  {
++                    id: m.id,
++                    provider: "opencode-go",
++                    name: c.name,
++                    tier: c.tier,
++                    icon: c.icon,
++                    contextWindow: m.contextWindow,
++                    reasoning: m.reasoning,
++                    cost: { input: m.cost.input, output: m.cost.output },
++                  },
++                ]
++              : [];
++          }),
++        );
++      } catch (e) {
++        console.error("[dpi-backend] OpenCode catalog unavailable; keeping OpenRouter only:", String(e));
++      }
++    }
++    // Table providers: static rows only. Live discovery of a vendor's own catalogue is a later
++    // column (`fetchModels`) — until then a table model must be listed here to appear.
++    for (const [id, entry] of Object.entries(this.table?.providers ?? {})) {
++      if (!this.models.getProvider(id)) continue;
++      for (const m of entry.models ?? [])
++        list.push({
++          id: m.id,
++          provider: id,
++          name: m.name ?? m.id,
++          tier: m.tier ?? "?",
++          icon: m.icon ?? "gear.png",
++          contextWindow: m.contextWindow ?? 128000,
++          reasoning: m.reasoning ?? false,
++          cost: { input: m.cost?.input ?? 0, output: m.cost?.output ?? 0 },
++        });
++    }
++    return list;
++  }
++
++  /** A role name stands in for the concrete ref it maps to, wherever a model ref is accepted. */
++  private resolveRole(model?: ModelRef): ModelRef | undefined {
++    if (!model || typeof model.modelId !== "string") return model;
++    return roleRef(this.table, model.modelId) ?? model;
+   }
+ 
+   routedModel(model?: ModelRef): ModelRef {
++    const ref = this.resolveRole(model);
+     if (this.options.provider === "faux") {
+-      const id = fauxModels.some((m) => m.id === model?.modelId) ? model!.modelId : fauxModels[0].id;
++      const id = fauxModels.some((m) => m.id === ref?.modelId) ? ref!.modelId : fauxModels[0].id;
+       return { provider: "faux", modelId: id };
+     }
+-    const exact = model?.provider === "openrouter" ? model.modelId : `${model?.provider}/${model?.modelId}`;
++    // A table provider that accepts any model routes back to itself when it is registered here.
++    if (
++      ref?.provider &&
++      allowsAnyModel(this.table, ref.provider) &&
++      this.models.getProvider(ref.provider)
++    )
++      return { provider: ref.provider, modelId: ref.modelId };
++    // A stored OpenCode ref routes back to OpenCode when the provider is registered on this device;
++    // anything else keeps the OpenRouter rules below.
++    if (ref?.provider === "opencode-go" && this.models.getProvider("opencode-go")) {
++      const id = curatedOpencodeModels.some((m) => m.id === ref.modelId) ? ref.modelId : defaultOpencodeModelId;
++      return { provider: "opencode-go", modelId: id };
++    }
++    const exact = ref?.provider === "openrouter" ? ref.modelId : `${ref?.provider}/${ref?.modelId}`;
+     return {
+       provider: "openrouter",
+       modelId: curatedModels.some((m) => m.id === exact) ? exact : defaultModelId,
+@@ -312,15 +410,21 @@ export class Store {
+   }
+ 
+   validateModel(model: unknown): ModelRef {
+-    const m = model as ModelRef | undefined;
++    const m = this.resolveRole(model as ModelRef | undefined);
+     if (!m || typeof m.provider !== "string" || typeof m.modelId !== "string")
+       throw invalid("model must be { provider, modelId }");
+     const known =
+       this.options.provider === "faux"
+         ? m.provider === "faux" && fauxModels.some((f) => f.id === m.modelId)
+-        : m.provider === "openrouter" &&
+-          curatedModels.some((c) => c.id === m.modelId) &&
+-          !!this.models.getModel(m.provider, m.modelId);
++        : allowsAnyModel(this.table, m.provider) && !!this.models.getProvider(m.provider)
++          ? true
++          : m.provider === "opencode-go"
++            ? !!this.models.getProvider("opencode-go") &&
++              curatedOpencodeModels.some((c) => c.id === m.modelId) &&
++              !!this.models.getModel(m.provider, m.modelId)
++            : m.provider === "openrouter" &&
++              curatedModels.some((c) => c.id === m.modelId) &&
++              !!this.models.getModel(m.provider, m.modelId);
+     if (!known) throw invalid(`Unknown model ${m.provider}/${m.modelId}. Choose one from GET /v1/device models`);
+     return { provider: m.provider, modelId: m.modelId };
+   }
+@@ -1134,7 +1238,12 @@ export class Store {
+     const jobs = this.opened.get(row.id)?.jobs;
+     if (!jobs) throw new ApiFault("unavailable", "Session is not open");
+     const taskId = await c.commit(async (tx) => {
+-      const id = await jobs.start(tx, c.id, { def, input, startedBy: "you", now: Date.now() });
++      // A policy refusal (anti-collusion) is the caller's mistake, not a server fault: report it as invalid.
++      const id = await jobs
++        .start(tx, c.id, { def, input, startedBy: "you", now: Date.now() })
++        .catch((e: Error) => {
++          throw /^anti-collusion:/.test(e?.message ?? "") ? invalid(e.message) : e;
++        });
+       await tx.appendEntry(c.id, { kind: "demo.job", data: { taskId: id as number, job: def.id, text: `Started ${def.title}` } });
+       return id;
+     }, ctx);
+diff --git a/apps/dpi-backend/tests/api.test.ts b/apps/dpi-backend/tests/api.test.ts
+index d08af17..6e47e62 100644
+--- a/apps/dpi-backend/tests/api.test.ts
++++ b/apps/dpi-backend/tests/api.test.ts
+@@ -91,7 +91,19 @@ test("REST v1: auth, sessions, agents, messages, waits, idempotency, errors", as
+ 
+     // Demo extension + docs.
+     // Durable jobs: definitions on the device, a run started by a client, then one started by the agent's tool.
+-    assert.deepEqual((await client.device()).jobs?.map((j) => j.id), ["workspace-snapshot", "release-check", "change-watch"]);
++    assert.deepEqual(
++      (await client.device()).jobs?.map((j) => j.id),
++      [
++        "workspace-snapshot",
++        "release-check",
++        "change-watch",
++        "sop1-proof-of-fix",
++        "sop3-cross-agent-review",
++        "sop2-triage",
++        "sop5-research-sweep",
++        "branch-cleanup",
++      ],
++    );
+     const runs = async () => (await main.doc<JobRunsDoc>("demo.job-runs")).value.items;
+     const job = await main.demo<{ taskId: number }>("jobs", { job: "workspace-snapshot" });
+     await until(async () => (await runs())[job.taskId]?.status === "completed", 15000, "job");
+diff --git a/apps/dpi-backend/tests/helpers.ts b/apps/dpi-backend/tests/helpers.ts
+index c3c8908..513c80f 100644
+--- a/apps/dpi-backend/tests/helpers.ts
++++ b/apps/dpi-backend/tests/helpers.ts
+@@ -14,10 +14,10 @@ export async function until(fn: () => Promise<boolean>, timeout = 15000, what =
+ }
+ export const faux = { provider: "faux", modelId: "echo" };
+ 
+-export async function tempStore() {
++export async function tempStore(provider: "openrouter" | "opencode-go" | "faux" = "faux") {
+   const root = await realpath(await mkdtemp(join(tmpdir(), "dpi-be-")));
+   await mkdir(join(root, "work", "project", "nested"), { recursive: true });
+-  const options = { dataDir: join(root, "data"), startDirs: [join(root, "work")], name: "test", provider: "faux" as const };
++  const options = { dataDir: join(root, "data"), startDirs: [join(root, "work")], name: "test", provider };
+   return {
+     root,
+     work: join(root, "work"),
+@@ -58,6 +58,7 @@ export async function bootServer(opts: { home: string; startDirs: string; token:
+         DPI_ENV_FILE: resolve(opts.home, "none.env"),
+         DPI_TOKEN: opts.token,
+         DPI_PROVIDER: "faux",
++        DPI_RECIPES: "1",
+         DPI_START_DIRS: opts.startDirs,
+         DPI_DEVICE_NAME: opts.name ?? "test-device",
+       },
+diff --git a/apps/dpi-playground/package-lock.json b/apps/dpi-playground/package-lock.json
+index 25ead7d..1ed2020 100644
+--- a/apps/dpi-playground/package-lock.json
++++ b/apps/dpi-playground/package-lock.json
+@@ -28,9 +28,6 @@
+         "vue-tsc": "latest"
+       }
+     },
+-    "apps/dpi-playground-be": {
+-      "extraneous": true
+-    },
+     "apps/dpi-playground-fe": {},
+     "apps/dpi-playground-hub": {},
+     "node_modules/@babel/helper-string-parser": {
+diff --git a/apps/dpi-sdk/src/jobs.ts b/apps/dpi-sdk/src/jobs.ts
+index 088c0c6..6f4e7d6 100644
+--- a/apps/dpi-sdk/src/jobs.ts
++++ b/apps/dpi-sdk/src/jobs.ts
+@@ -13,14 +13,27 @@ export type JobInputSpec = {
+   default: JobInputValue;
+   min?: number;
+   max?: number;
++  /** A string input that may legitimately be empty (an unset filter), so "" is a value, not a mistake. */
++  optional?: boolean;
+ };
+ 
+ export type JobPhaseSpec = {
+   id: string;
+   label: string;
+   summary: string;
+-  /** `approval` phases wait for a person's decision; `repeat` phases save one checkpoint per iteration. */
+-  kind?: "approval" | "repeat";
++  /**
++   * `approval` phases wait for a person's decision; `repeat` phases save one checkpoint per iteration;
++   * `escalate` phases run one command whose approval tier decides the flow — routines run immediately,
++   * anything destructive parks the run until a person answers, and anything on the never list is refused
++   * with no approval path at all.
++   */
++  kind?: "approval" | "repeat" | "escalate";
++  /**
++   * Escalate phases only: the shell command, with `${name}` substituted from the run's inputs and the
++   * data earlier phases saved. It is rendered before it is classified, so the alert names exactly the
++   * command that would run.
++   */
++  command?: string;
+ };
+ 
+ export type JobDef = {
+@@ -35,6 +48,11 @@ export type JobDef = {
+   resultPath: string;
+   /** Typical run time in seconds, without the approval wait. */
+   seconds: number;
++  /**
++   * Cross-agent review only: the two input names that carry the author's and the reviewer's identity.
++   * The engine refuses to start a run where they are equal, so an agent can never review its own work.
++   */
++  reviewGate?: { author: string; reviewer: string };
+ };
+ 
+ export type JobStepKind = "command" | "tool" | "agent" | "state" | "approval" | "checkpoint" | "note";
+@@ -54,6 +72,17 @@ export type JobStep = {
+   ms?: number;
+   /** For subagent steps: the child conversation that made the call. */
+   conversationId?: number;
++  /** For subagent steps: what that call cost, as the provider reported it. Phase and run totals sum these. */
++  cost?: JobCost;
++};
++
++/** Tokens and money a run spent, summed from the model turns of its subagent conversations. */
++export type JobCost = {
++  input: number;
++  output: number;
++  cacheRead: number;
++  cacheWrite: number;
++  total: number;
+ };
+ 
+ export type JobPhaseRun = {
+@@ -65,6 +94,8 @@ export type JobPhaseRun = {
+   summary?: string;
+   steps: JobStep[];
+   progress?: { done: number; total: number };
++  /** Money this phase spent, as reported by the provider for each turn. */
++  cost?: JobCost;
+ };
+ 
+ export type JobRun = {
+@@ -86,6 +117,8 @@ export type JobRun = {
+   childConversationId?: number;
+   /** How many times the run continued from a checkpoint after a restart. */
+   resumed: number;
++  /** Money and tokens the whole run spent, measured from the provider's usage. */
++  cost?: JobCost;
+   result?: string;
+   error?: string;
+   startedAt: number;
+-- 
+2.56.1
+

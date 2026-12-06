@@ -1,0 +1,927 @@
+From fd004e96e9c467b8dc72b9adb3a101a8940d332c Mon Sep 17 00:00:00 2001
+From: capstan <noreply@localhost>
+Date: Sun, 6 Dec 2026 14:15:05 +0100
+Subject: [PATCH] examples: optional workflow recipes gated behind
+ DPI_RECIPES=1
+
+---
+ apps/dpi-backend/src/main.ts             |   5 +
+ apps/dpi-backend/src/recipes/README.md   |  19 +
+ apps/dpi-backend/src/recipes/examples.ts | 823 +++++++++++++++++++++++
+ apps/dpi-backend/tests/sop5.test.ts      |  26 +
+ 4 files changed, 873 insertions(+)
+ create mode 100644 apps/dpi-backend/src/recipes/README.md
+ create mode 100644 apps/dpi-backend/src/recipes/examples.ts
+ create mode 100644 apps/dpi-backend/tests/sop5.test.ts
+
+diff --git a/apps/dpi-backend/src/main.ts b/apps/dpi-backend/src/main.ts
+index 848f542..d3b28a5 100644
+--- a/apps/dpi-backend/src/main.ts
++++ b/apps/dpi-backend/src/main.ts
+@@ -8,12 +8,17 @@ import { bearerAuth } from "./auth.js";
+ import { errorMiddleware } from "./errors.js";
+ import { v1 } from "./routes.js";
+ 
++// The example recipes (proof of fix, triage, review, research) are not part of a
++// default install; `DPI_RECIPES=1` is the whole switch.
++if (process.env.DPI_RECIPES === "1") await import("./recipes/examples.js");
++
+ const config = loadConfig();
+ const store = await Store.open({
+   dataDir: config.dataDir,
+   startDirs: config.startDirs,
+   name: config.name,
+   provider: config.provider,
++  providersFile: config.providersFile,
+ });
+ 
+ const app = express();
+diff --git a/apps/dpi-backend/src/recipes/README.md b/apps/dpi-backend/src/recipes/README.md
+new file mode 100644
+index 0000000..aa364a2
+--- /dev/null
++++ b/apps/dpi-backend/src/recipes/README.md
+@@ -0,0 +1,19 @@
++# Recipes — examples, not defaults
++
++Five jobs live in `examples.ts`: proof of fix (SOP 1), triage (SOP 2),
++cross-agent review (SOP 3), research sweep (SOP 5), and the merged-branch cleanup
++that SOP 1 leaves behind.
++
++They are not part of a default install. They encode one operator's way of working,
++learned on one fleet, and a default that decided how your loop thinks would be
++somebody else's judgement wearing the product's name. Read them, copy them, change
++them; the mechanisms they use — phases, approval gates, retries, the Tier-3 gate —
++are in `../jobs.ts` and are what the product actually promises.
++
++```sh
++DPI_RECIPES=1 npm run dev      # the five jobs appear in the job list
++```
++
++Without that variable the engine registers `workspace-snapshot`, `release-check`
++and `change-watch`, and nothing here runs. Tests that exercise these jobs import
++this folder explicitly, which is the same door a person uses.
+diff --git a/apps/dpi-backend/src/recipes/examples.ts b/apps/dpi-backend/src/recipes/examples.ts
+new file mode 100644
+index 0000000..340862e
+--- /dev/null
++++ b/apps/dpi-backend/src/recipes/examples.ts
+@@ -0,0 +1,823 @@
++/**
++ * Example recipes: one operator's method, published as examples and not as defaults.
++ *
++ * Five jobs live here — proof of fix (SOP 1), triage (SOP 2), cross-agent review
++ * (SOP 3), research sweep (SOP 5), and the branch cleanup SOP 1 leaves behind.
++ * They encode a specific way of working, learned on one fleet, and they are here
++ * to be read and copied. Nothing in this folder is registered until something asks
++ * for it: `DPI_RECIPES=1` in the engine's environment, or an explicit import from
++ * a test. A default install runs the mechanisms in `jobs.ts` and none of this.
++ */
++import {
++  GH_BOT,
++  HANDLERS,
++  JOB_DEFS,
++  RESULT_ROOT,
++  clip,
++  q,
++  type Data,
++} from "../jobs.js";
++import {
++  braveSearch,
++  domainFilter,
++  firecrawlSearch,
++  formatHits,
++  type SearchHit,
++} from "../search.js";
++
++// ------------------------------------------------------------------ SOP 1: proof of fix
++// Reproduce a documented failure, find the cause, fix it, prove RED -> GREEN,
++// stop for a human, then open a DRAFT pull request. Never merges, never pushes
++// to the default branch, never acts twice for the same issue.
++
++const SOP1 = "sop1-proof-of-fix";
++
++JOB_DEFS.push({
++  id: SOP1,
++  title: "SOP 1 — proof of fix",
++  summary:
++    "Reproduce a failing check from an issue, diagnose it read-only, apply the smallest fix, prove the check goes RED to GREEN, wait for your approval, then open a draft PR.",
++  phases: [
++    { id: "ingest", label: "Ingest", summary: "Read the issue, the repo state and the baseline commit" },
++    { id: "reproduce", label: "Reproduce", summary: "Run the checks and capture the failure (RED)" },
++    { id: "diagnose", label: "Diagnose", summary: "Find the cause without editing anything" },
++    { id: "fix", label: "Fix", summary: "Apply the smallest fix and re-run the checks (GREEN)" },
++    { id: "approve", label: "Approve", summary: "Wait for a person to approve the patch", kind: "approval" },
++    { id: "publish", label: "Publish", summary: "Commit to a branch and open a draft PR" },
++  ],
++  inputs: [
++    { name: "issue", type: "integer", default: 1, min: 1, description: "Issue number in this repo to fix" },
++    { name: "check", type: "string", default: "python3 -m unittest discover -s tests", description: "The command that must go RED then GREEN" },
++  ],
++  approval: true,
++  resultPath: `/${RESULT_ROOT}/sop1`,
++  seconds: 90,
++});
++
++HANDLERS[SOP1] = {
++  ingest: async (p) => {
++    const issue = Number(p.input.issue);
++    const check = String(p.input.check);
++    const raw = await p.exec(`gh issue view ${issue} --json title,body,url,state`, `gh issue view ${issue}`);
++    const meta = JSON.parse(raw) as { title?: string; body?: string; url?: string; state?: string };
++    const branch = (await p.exec("git rev-parse --abbrev-ref HEAD", "git rev-parse --abbrev-ref HEAD")).trim();
++    const head = (await p.exec("git rev-parse --short HEAD", "git rev-parse --short HEAD")).trim();
++    const dirty = (await p.exec("git status --porcelain | wc -l", "git status --porcelain")).trim();
++    if (Number(dirty) > 0) throw Error(`working tree is dirty (${dirty} paths); refusing to start on an unclean baseline`);
++    return {
++      done: `#${issue} on ${branch}@${head}`,
++      data: {
++        issue, issueTitle: meta.title ?? "", issueBody: clip(meta.body ?? "", 4000),
++        issueUrl: meta.url ?? "", branch, head, check,
++      },
++    };
++  },
++
++  reproduce: async (p) => {
++    const check = String(p.data.check);
++    const r = await p.step("command", check, async () => {
++      const out = await p.shell(check);
++      return { value: out, detail: `exit ${out.code}` };
++    });
++    if (r.code === 0) throw Error("cannot reproduce: the check already passes on the baseline");
++    return {
++      done: `RED confirmed (exit ${r.code})`,
++      data: { redExit: r.code, redOutput: clip(r.out, 3000) },
++    };
++  },
++
++  diagnose: async (p) => {
++    const notes = await p.agent(
++      `You are diagnosing a failure, read-only. Do not edit any file.\n\n` +
++        `Issue #${p.data.issue}: ${p.data.issueTitle}\n${p.data.issueBody}\n\n` +
++        `The command \`${p.data.check}\` fails with:\n${p.data.redOutput}\n\n` +
++        `You have bash, but this phase is read-only by policy: do not modify, create or delete any file. ` +
++        `Run the command yourself to confirm, read the files it names, and reply in at most 12 lines: ` +
++        `(1) the exact cause, (2) the file and line, (3) the smallest fix, (4) what could break if that fix is wrong. ` +
++        `If the cause is ambiguous, say so instead of guessing.`,
++      { tools: "readonly-bash" },
++    );
++    // A rule the phase cannot break: diagnose may read and run commands, but the tree must be untouched.
++    const dirty = (await p.exec("git status --porcelain", "git status --porcelain")).trim();
++    if (dirty) {
++      await p.exec("git checkout -- . && git clean -fd", "revert edits made during a read-only phase");
++      throw Error("diagnose modified the working tree; changes were reverted and the run stopped (read-only phase violated)");
++    }
++    return { done: clip(notes.split("\n").find((l) => l.trim()) ?? "Diagnosed", 120), data: { rca: notes } };
++  },
++
++  fix: async (p) => {
++    const report = await p.agent(
++      `Apply the smallest fix for issue #${p.data.issue}. Diagnosis so far:\n${p.data.rca}\n\n` +
++        `You have the \`bash\` tool and no editor tool, so edit files through bash ` +
++        `(python3 heredocs, sed, or cat > file). Do not say you cannot write — use bash.\n\n` +
++        `Rules: change as few files as possible; never weaken or delete the check to make it pass; ` +
++        `no reformatting of unrelated code. Then run \`${p.data.check}\` yourself and report the exit code.\n\n` +
++        `End your reply with exactly one line, no preamble: PLAIN: <one sentence, in the words a non-engineer ` +
++        `would use, saying what was wrong and what it means for the project. No file names, no test names, no jargon.>`,
++      { tools: "write" },
++    );
++    const plainLine = (report.split("\n").reverse().find((l) => /^\s*PLAIN:/i.test(l)) ?? "")
++      .replace(/^\s*PLAIN:\s*/i, "")
++      .trim();
++    const r = await p.shell(String(p.data.check));
++    if (r.code !== 0) throw Error(`the check still fails after the fix (exit ${r.code}): ${clip(r.out, 400)}`);
++    // `git diff HEAD` on purpose: a subagent that stages its own work must not look like it changed nothing.
++    const diff = await p.exec("git diff HEAD --stat", "git diff HEAD --stat");
++    if (!diff.trim()) throw Error("the check passes but the working tree is unchanged — the fix did not happen");
++    return {
++      done: plainLine
++        ? plainLine.length > 260
++          ? `${plainLine.slice(0, plainLine.lastIndexOf(". ", 260) + 1 || 257)}…`
++          : plainLine
++        : clip(`GREEN confirmed: ${diff.split("\n").slice(-1)[0] ?? "check passes"}`, 200),
++      data: { greenOutput: clip(r.out, 1500), diffStat: clip(diff, 1500), plain: clip(plainLine, 400) },
++    };
++  },
++
++  approve: async () => {
++    throw Error("approval phases run in the engine");
++  },
++
++  publish: async (p) => {
++    const branch = `sop1/issue-${p.data.issue}`;
++    const existing = (await p.shell(`gh pr list --head ${q(branch)} --json number,url --limit 1`)).out.trim();
++    if (existing && existing !== "[]") {
++      const [pr] = JSON.parse(existing) as { number: number; url: string }[];
++      await p.saveState(`/${RESULT_ROOT}/sop1`, {
++        run: p.run.n, issue: p.data.issue, branch, pr: pr.url, reused: true,
++        at: new Date(p.now()).toISOString(),
++      });
++      return { done: `Draft PR already exists: #${pr.number} (nothing repeated)` };
++    }
++    await p.exec(`git checkout -B ${q(branch)}`, `git checkout -B ${branch}`);
++    await p.exec("git add -A", "git add -A");
++    await p.exec(
++      `git -c user.name='SOP-1 agent' -c user.email='sop1@localhost' commit -m ${q(
++        `fix: ${clip(String(p.data.issueTitle), 60)} (sop1 #${p.data.issue})`,
++      )}`,
++      "git commit",
++    );
++    await p.exec(`git push -u origin ${q(branch)}`, `git push -u origin ${branch}`);
++    const body = [
++      `Automated fix for #${p.data.issue}.`,
++      // The closing keyword is the whole point of shipping a fix against an issue: without it the merge
++      // lands and the issue stays open, so the board keeps claiming work that is already done.
++      "",
++      `Closes #${p.data.issue}.`,
++      "",
++      "**Proof**",
++      `- baseline: \`${p.data.check}\` failed (exit ${p.data.redExit})`,
++      "- after fix: passes",
++      "",
++      "**Diagnosis**",
++      "```",
++      String(p.data.rca ?? "").slice(0, 2000),
++      "```",
++      "",
++      "**Diff**",
++      "```",
++      String(p.data.diffStat ?? "").slice(0, 1000),
++      "```",
++      "",
++      `Draft only — a human merges. Run #${p.run.n}.`,
++    ].join("\n");
++    const created = await p.exec(
++      `${GH_BOT} pr create --draft --base ${q(String(p.data.branch))} --head ${q(branch)} --title ${q(
++        `SOP-1: fix #${p.data.issue}`,
++      )} --body ${q(body)}`,
++      "pr create --draft",
++    );
++    const url = (created.match(/https:\/\/\S+/) ?? [""])[0];
++    await p.saveState(`/${RESULT_ROOT}/sop1`, {
++      run: p.run.n, issue: p.data.issue, branch, pr: url, reused: false,
++      at: new Date(p.now()).toISOString(),
++    });
++    return { done: `Draft PR opened: ${url || "see gh output"}` };
++  },
++};
++
++// ------------------------------------------------------------------ SOP 3: cross-agent review
++// Review somebody else's change, never your own. Static scan, STRIDE review, dynamic
++// verification against the PR's own head, a human gate, then a review COMMENT only:
++// an approving review is a merge gate and stays a human hand.
++
++const SOP3 = "sop3-cross-agent-review";
++
++JOB_DEFS.push({
++  id: SOP3,
++  title: "SOP 3 — cross-agent review",
++  summary:
++    "Scope a pull request, scan the diff for the mechanical risks, review it against STRIDE read-only, verify the branch by running its checks, wait for your approval, then post the review as a comment.",
++  phases: [
++    { id: "scope", label: "Scope", summary: "Read the PR, its files and its diff" },
++    { id: "scan", label: "Scan", summary: "Deterministic scan of the diff for secrets and dangerous patterns" },
++    { id: "review", label: "Review", summary: "STRIDE review of the diff, read-only, naming file and line" },
++    { id: "verify", label: "Verify", summary: "Check out the PR head in a scratch worktree and run its checks" },
++    { id: "approve", label: "Approve", summary: "Wait for a person to approve posting the review", kind: "approval" },
++    { id: "submit", label: "Submit", summary: "Post the review as a comment on the pull request" },
++  ],
++  inputs: [
++    { name: "pr", type: "integer", default: 2, min: 1, description: "Pull request number in this repo" },
++    { name: "author", type: "string", default: "builder", description: "Who produced the change (agent identity)" },
++    { name: "reviewer", type: "string", default: "reviewer", description: "Who reviews it (agent identity); must differ from author" },
++    { name: "check", type: "string", default: "python3 -m unittest discover -s tests", description: "Command that must pass on the PR head" },
++  ],
++  approval: true,
++  reviewGate: { author: "author", reviewer: "reviewer" },
++  resultPath: `/${RESULT_ROOT}/sop3`,
++  seconds: 120,
++});
++
++/** Mechanical risks in a diff. Deliberately patterns, not judgement: the model reviews afterwards. */
++const SCAN_RULES: { id: string; severity: "high" | "medium"; why: string; re: RegExp }[] = [
++  { id: "credential", severity: "high", why: "a credential or private key is in the diff", re: /(AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,})/g },
++  { id: "shell-injection", severity: "high", why: "shell interpretation of built strings", re: /(shell\s*=\s*True|os\.system\(|subprocess\.call\([^)]*shell\s*=\s*True)/g },
++  { id: "dynamic-eval", severity: "high", why: "code built from strings at runtime", re: /\b(eval|exec)\s*\(/g },
++  { id: "destructive", severity: "high", why: "an irreversible filesystem command", re: /\brm\s+-rf?\s+[/~]/g },
++  { id: "world-writable", severity: "medium", why: "permissions loosened", re: /\bchmod\s+(777|666)\b/g },
++  { id: "network-egress", severity: "medium", why: "a new outbound call", re: /\b(curl|wget|requests\.(get|post)|fetch\()/g },
++  { id: "auth-touch", severity: "medium", why: "authentication or crypto changed", re: /\b(password|passwd|token|secret|jwt|hmac|sha1|md5)\b/gi },
++];
++
++/** The deterministic half of SOP 3: rule counts over a diff, no model involved. Exported so it can be tested. */
++export function scanDiff(diff: string) {
++  const findings: { id: string; severity: "high" | "medium"; why: string; hits: number }[] = [];
++  for (const rule of SCAN_RULES) {
++    const hits = (diff.match(rule.re) ?? []).length;
++    if (hits) findings.push({ id: rule.id, severity: rule.severity, why: rule.why, hits });
++  }
++  return findings;
++}
++
++HANDLERS[SOP3] = {
++  scope: async (p) => {
++    const pr = Number(p.input.pr);
++    const raw = await p.exec(
++      `gh pr view ${pr} --json number,title,body,author,baseRefName,headRefName,files,additions,deletions,isDraft,url`,
++      `gh pr view ${pr}`,
++    );
++    const meta = JSON.parse(raw) as {
++      title?: string;
++      body?: string;
++      author?: { login?: string };
++      baseRefName?: string;
++      headRefName?: string;
++      files?: { path: string }[];
++      additions?: number;
++      deletions?: number;
++      url?: string;
++    };
++    const diff = await p.exec(`gh pr diff ${pr}`, `gh pr diff ${pr}`);
++    if (!diff.trim()) throw Error(`PR #${pr} has no diff — there is nothing to review`);
++    const files = (meta.files ?? []).map((f) => f.path);
++    return {
++      done: `#${pr}: ${files.length} files, +${meta.additions ?? 0}/-${meta.deletions ?? 0}`,
++      data: {
++        pr,
++        title: meta.title ?? "",
++        body: clip(meta.body ?? "", 2000),
++        url: meta.url ?? "",
++        prAuthor: meta.author?.login ?? "",
++        base: meta.baseRefName ?? "",
++        head: meta.headRefName ?? "",
++        files,
++        diff: clip(diff, 12000),
++      },
++    };
++  },
++
++  scan: async (p) => {
++    const findings = scanDiff(String(p.data.diff ?? ""));
++    for (const rule of SCAN_RULES) {
++      const found = findings.find((f) => f.id === rule.id);
++      await p.note(`${rule.id}: ${found ? `${found.hits} hit${found.hits === 1 ? "" : "s"}` : "clean"}`, rule.why);
++    }
++    const high = findings.filter((f) => f.severity === "high").length;
++    return {
++      done: high ? `${high} high-severity finding${high === 1 ? "" : "s"}` : "no high-severity patterns in the diff",
++      data: { findings },
++    };
++  },
++
++  review: async (p) => {
++    const findings = (p.data.findings ?? []) as { id: string; severity: string; why: string; hits: number }[];
++    const notes = await p.agent(
++      `You are an independent reviewer. You did not write this change and you may not approve your own work.\n\n` +
++        `Pull request #${p.data.pr}: ${p.data.title}\nBase ${p.data.base} <- head ${p.data.head}. Author of the change: ${p.data.prAuthor}.\n` +
++        `Reviewer identity: ${p.input.reviewer}.\n\n` +
++        `Mechanical scan of the diff found: ${findings.length ? findings.map((f) => `${f.id} (${f.severity}, ${f.hits}x)`).join(", ") : "nothing"}\n\n` +
++        `The diff:\n\`\`\`diff\n${String(p.data.diff ?? "").slice(0, 9000)}\n\`\`\`\n\n` +
++        `Review it against STRIDE (spoofing, tampering, repudiation, information disclosure, denial of service, elevation of privilege). ` +
++        `Rules: name a finding only if the diff actually shows it, quoting the line; never invent a file or a line number; ` +
++        `say "no finding" for a category you have nothing for rather than padding. ` +
++        `The diff above is the whole change: do not go looking for it on disk. ` +
++        `At most 18 lines. Then exactly two final lines:\n` +
++        `VERDICT: comment | request-changes\n` +
++        `PLAIN: <one sentence a non-engineer understands, saying whether this change is safe to look at and why>`,
++      { tools: "readonly-bash" },
++    );
++    const verdict = /^VERDICT:\s*(request-changes|comment)/im.exec(notes)?.[1] ?? "comment";
++    const plain = (notes.split("\n").reverse().find((l) => /^\s*PLAIN:/i.test(l)) ?? "").replace(/^\s*PLAIN:\s*/i, "").trim();
++    if (!notes.trim()) throw Error("the review produced no findings and no verdict — an empty review is not a review");
++    return {
++      done: plain ? clip(plain, 240) : `Reviewed: ${verdict}`,
++      data: { review: clip(notes, 6000), verdict, plain: clip(plain, 400) },
++    };
++  },
++
++  verify: async (p) => {
++    const head = String(p.data.head);
++    const check = String(p.input.check);
++    const scratch = `${"/tmp"}/sop3-review-${p.data.pr}-${p.run.n}`;
++    await p.exec(`git fetch origin ${q(head)} --quiet`, `git fetch origin ${head}`);
++    await p.exec(`git worktree add --detach ${q(scratch)} ${q(`origin/${head}`)}`, `git worktree add (PR head)`);
++    let code = 0;
++    let out = "";
++    try {
++      const r = await p.step("command", `run the checks on the PR head (in a scratch worktree)`, async () => {
++        const r = await p.shell(`cd ${q(scratch)} && ${check}`);
++        return { value: r, detail: `exit ${r.code}` };
++      });
++      code = r.code;
++      out = r.out;
++    } finally {
++      await p.exec(`git worktree remove --force ${q(scratch)}`, "remove the scratch worktree").catch(() => "");
++    }
++    // A failing check is a finding, not a crash: the reviewer reports it and a person decides.
++    return {
++      done: code === 0 ? `checks pass on ${head}` : `checks FAIL on ${head} (exit ${code})`,
++      data: { verifyExit: code, verifyOutput: clip(out, 2500), verified: code === 0 },
++    };
++  },
++
++  approve: async () => {
++    throw Error("approval phases run in the engine");
++  },
++
++  submit: async (p) => {
++    const pr = Number(p.data.pr);
++    const findings = (p.data.findings ?? []) as { id: string; severity: string; why: string }[];
++    const body = [
++      `Cross-agent review (SOP 3), run #${p.run.n}. Reviewer \`${p.input.reviewer}\`; author \`${p.input.author}\`.`,
++      "",
++      `**Verdict:** ${p.data.verdict}`,
++      "",
++      "**Mechanical scan**",
++      findings.length ? findings.map((f) => `- \`${f.id}\` (${f.severity}): ${f.why}`).join("\n") : "- nothing detected",
++      "",
++      "**Checks on the PR head**",
++      p.data.verified ? "- pass" : `- FAIL (exit ${p.data.verifyExit})`,
++      "",
++      "**Review**",
++      "```",
++      String(p.data.review ?? "").slice(0, 5000),
++      "```",
++      "",
++      "Posted as a comment, never an approving review: a human merges.",
++    ].join("\n");
++    const out = await p.exec(`${GH_BOT} pr review ${pr} --comment --body ${q(body)}`, `pr review ${pr} --comment`);
++    await p.saveState(`/${RESULT_ROOT}/sop3`, {
++      run: p.run.n,
++      pr,
++      verdict: p.data.verdict,
++      verified: Boolean(p.data.verified),
++      at: new Date(p.now()).toISOString(),
++    });
++    return { done: `Review posted on PR #${pr} (${clip(String(out).trim(), 80) || "comment"})` };
++  },
++};
++
++// ------------------------------------------------------------------ SOP 2: triage
++// Turn an issue into a scoped plan with a recommendation, and stop for a person before
++// anything is filed. No code is written in this SOP.
++
++const SOP2 = "sop2-triage";
++
++JOB_DEFS.push({
++  id: SOP2,
++  title: "SOP 2 — triage",
++  summary:
++    "Read an issue, try to reproduce it, scope it (in, out, unknowns), produce a work breakdown with risks and a build/defer/kill recommendation, wait for your approval, then save the plan.",
++  phases: [
++    { id: "ingest", label: "Ingest", summary: "Read the issue and the repo state" },
++    { id: "reproduce", label: "Reproduce", summary: "Run the given check, or record that there is none" },
++    { id: "scope", label: "Scope", summary: "What is in, what is out, what is unknown" },
++    { id: "plan", label: "Plan", summary: "Work breakdown, risks and a recommendation" },
++    { id: "approve", label: "Approve", summary: "Wait for a person to approve the plan", kind: "approval" },
++    { id: "file", label: "File", summary: "Save the plan to App State and to plans/" },
++  ],
++  inputs: [
++    { name: "issue", type: "integer", default: 1, min: 1, description: "Issue number in this repo" },
++    { name: "check", type: "string", default: "none", description: "Optional command that shows the problem; 'none' if there is nothing to run" },
++  ],
++  approval: true,
++  resultPath: `/${RESULT_ROOT}/sop2`,
++  seconds: 90,
++});
++
++HANDLERS[SOP2] = {
++  ingest: async (p) => {
++    const issue = Number(p.input.issue);
++    const raw = await p.exec(`gh issue view ${issue} --json title,body,url,state,labels`, `gh issue view ${issue}`);
++    const meta = JSON.parse(raw) as { title?: string; body?: string; url?: string; state?: string; labels?: { name: string }[] };
++    const head = (await p.exec("git rev-parse --short HEAD", "git rev-parse --short HEAD")).trim();
++    return {
++      done: `#${issue} ${meta.state ?? ""}`.trim(),
++      data: {
++        issue,
++        title: meta.title ?? "",
++        body: clip(meta.body ?? "", 4000),
++        url: meta.url ?? "",
++        labels: (meta.labels ?? []).map((l) => l.name),
++        head,
++      },
++    };
++  },
++
++  reproduce: async (p) => {
++    const check = String(p.input.check);
++    if (check === "none")
++      return { done: "No reproduction command supplied", data: { reproExit: null, reproOutput: "none" } };
++    const r = await p.step("command", check, async () => {
++      const r = await p.shell(check);
++      return { value: r, detail: `exit ${r.code}` };
++    });
++    return {
++      done: r.code === 0 ? "the check passes on this tree (no failure to reproduce)" : `failure reproduced (exit ${r.code})`,
++      data: { reproExit: r.code, reproOutput: clip(r.out, 2000) },
++    };
++  },
++
++  scope: async (p) => {
++    const notes = await p.agent(
++      `Scope this issue. Do not edit anything and do not propose code yet.\n\n` +
++        `Issue #${p.data.issue}: ${p.data.title}\n${p.data.body}\n\n` +
++        `Reproduction: ${p.data.reproExit === null ? "none supplied" : `exit ${p.data.reproExit}`}\n\n` +
++        `Read the repository and reply in at most 12 lines. Stay inside this working directory: read the files here ` +
++        `and run the checks here; never scan the filesystem outside it.\n` +
++        `(1) IN: what this issue actually requires, in one sentence; (2) OUT: what it does not require and must not grow into; ` +
++        `(3) UNKNOWN: what cannot be decided from the issue and the code; (4) the files that would have to change. ` +
++        `If the issue is ambiguous, say what you would ask rather than inventing an interpretation.`,
++      { tools: "readonly-bash" },
++    );
++    return { done: clip(notes.split("\n").find((l) => l.trim()) ?? "Scoped", 120), data: { scope: notes } };
++  },
++
++  plan: async (p) => {
++    const notes = await p.agent(
++      `Turn this scope into a work plan with a recommendation. You are advising a non-engineer who decides.\n\n` +
++        `Issue #${p.data.issue}: ${p.data.title}\n\nScope so far:\n${p.data.scope}\n\n` +
++        `Reply at most 20 lines:\n` +
++        `(1) STEPS: ordered, each one checkable, at most 6 of them; (2) RISK: what could go wrong and the cost if it does; ` +
++        `(3) EFFORT: rough, in the smallest unit you can defend; (4) RECOMMENDATION: build | defer | kill, with one reason. ` +
++        `Do not pad: an empty section is a fair answer.\n` +
++        `Then exactly one final line:\n` +
++        `PLAIN: <one sentence a non-engineer understands, saying what you recommend and why>`,
++      { tools: "readonly-bash" },
++    );
++    const plain = (notes.split("\n").reverse().find((l) => /^\s*PLAIN:/i.test(l)) ?? "").replace(/^\s*PLAIN:\s*/i, "").trim();
++    const rec = (/\bRECOMMENDATION:\s*(build|defer|kill)/i.exec(notes)?.[1] ?? "defer").toLowerCase();
++    return { done: plain ? clip(plain, 240) : `Plan: ${rec}`, data: { plan: clip(notes, 6000), plain: clip(plain, 400), recommendation: rec } };
++  },
++
++  approve: async () => {
++    throw Error("approval phases run in the engine");
++  },
++
++  file: async (p) => {
++    const plansDir = `${process.env.DPI_HOME ?? `${process.env.HOME ?? "."}/.capstan`}/plans`;
++    const path = `${plansDir}/issue-${p.data.issue}.md`;
++    const body = [
++      `# Plan for issue #${p.data.issue}: ${p.data.title}`,
++      "",
++      `SOP 2 run #${p.run.n} — recommendation **${p.data.recommendation}** (approved by you).`,
++      "",
++      `- Issue: ${p.data.url}`,
++      `- Baseline: ${p.data.head}`,
++      `- Reproduction: ${p.data.reproExit === null ? "none supplied" : `exit ${p.data.reproExit}`}`,
++      "",
++      "## Scope",
++      "",
++      String(p.data.scope ?? ""),
++      "",
++      "## Plan",
++      "",
++      String(p.data.plan ?? ""),
++      "",
++      "---",
++      "",
++      `Saved by SOP 2 at ${new Date(p.now()).toISOString()}.`,
++      "",
++    ].join("\n");
++    await p.exec(`mkdir -p ${q(plansDir)}`, "mkdir -p plans/");
++    await p.exec(
++      `python3 -c 'import sys,pathlib; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])' ${q(path)} ${q(body)}`,
++      `write plans/issue-${p.data.issue}.md`,
++    );
++    await p.saveState(`/${RESULT_ROOT}/sop2`, {
++      run: p.run.n,
++      issue: p.data.issue,
++      recommendation: p.data.recommendation,
++      file: path,
++      at: new Date(p.now()).toISOString(),
++    });
++    return { done: `Plan saved to ${path}` };
++  },
++};
++
++// ------------------------------------------------------------------ SOP 5: research sweep
++// Frame the question, gather evidence with citations, triangulate what disagrees, decide
++// against explicit criteria, stop for a person, then write the brief. Sources are a web search
++// (Brave, pre-fetched by the orchestrator), explicit URLs, or the local workspace corpus; an
++// unavailable search says so and falls back to the corpus instead of inventing sources.
++
++const SOP5 = "sop5-research-sweep";
++
++JOB_DEFS.push({
++  id: SOP5,
++  title: "SOP 5 — research sweep",
++  summary:
++    "Frame a question, gather evidence with citations, triangulate what disagrees, weigh the options, wait for your approval, then write a decision brief to briefs/.",
++  phases: [
++    { id: "frame", label: "Frame", summary: "Split the question and say what would change the answer" },
++    { id: "gather", label: "Gather", summary: "Collect evidence with citations from the given sources" },
++    { id: "triangulate", label: "Triangulate", summary: "Where the sources disagree, and what that means" },
++    { id: "decide", label: "Decide", summary: "Compare the options against stated criteria" },
++    { id: "approve", label: "Approve", summary: "Wait for a person to approve the finding", kind: "approval" },
++    { id: "publish", label: "Publish", summary: "Write the brief to briefs/" },
++  ],
++  inputs: [
++    { name: "question", type: "string", default: "Which SOP should the workforce build next, and why?", description: "The decision the brief must support" },
++    { name: "sources", type: "string", default: "local", description: "'search' for a web search, comma-separated URLs, or 'local' for the workspace corpus" },
++    {
++      name: "provider",
++      type: "string",
++      default: "auto",
++      description: "'auto' (Firecrawl when its key is present, else Brave), or 'firecrawl' / 'brave' to force one",
++    },
++    {
++      name: "include",
++      type: "string",
++      default: "",
++      optional: true,
++      description: "Comma-separated hostnames to search only (cannot be combined with exclude)",
++    },
++    {
++      name: "exclude",
++      type: "string",
++      default: "",
++      optional: true,
++      description: "Comma-separated hostnames to leave out, e.g. aggregators that only rank other people's work",
++    },
++    { name: "corpus", type: "string", default: "wiki", description: "Corpus folder used when sources is 'local'; relative to the workspace root" },
++  ],
++  approval: true,
++  resultPath: `/${RESULT_ROOT}/sop5`,
++  seconds: 120,
++});
++
++// SOP 5 gather: where the evidence may come from. Kept as pure functions so the rule is
++// testable without a model in the loop — `search` was added later and is a pure function of its inputs
++// because the phase used to say "no search API is wired yet" and stop there.
++export function gatherSourceMode(sources: string): "corpus" | "urls" | "search" {
++  const s = String(sources ?? "").trim().toLowerCase();
++  if (!s || s === "local" || s === "corpus") return "corpus";
++  if (s === "search" || s === "web") return "search";
++  return "urls";
++}
++
++/**
++ * Which web search answers a sweep. `auto` prefers Firecrawl because it returns page text in the
++ * same request — the only way to keep the "one bounded request" rule when a phase has to read the
++ * page rather than a snippet. The choice is recorded on the phase, so a run cannot be mistaken for
++ * the other provider later.
++ */
++export function chooseSearchProvider(requested: string, keys: { firecrawl?: string; brave?: string }): "firecrawl" | "brave" {
++  const want = String(requested ?? "").trim().toLowerCase();
++  if (want === "firecrawl" || want === "brave") return want;
++  return (keys.firecrawl ?? "").trim() ? "firecrawl" : "brave";
++}
++
++export function gatherSourcesPrompt(args: {
++  mode: "corpus" | "urls" | "search";
++  sources: string;
++  corpus: string;
++  hits?: SearchHit[];
++  searchError?: string;
++  provider?: "firecrawl" | "brave";
++}): string {
++  if (args.mode === "corpus") {
++    return `the local corpus at ${args.corpus} — search it with grep/rg and read the files that matter`;
++  }
++  if (args.mode === "urls") {
++    return `these URLs, fetched with curl (bounded: at most 6 requests): ${args.sources}`;
++  }
++  if (args.searchError) {
++    return (
++      `SEARCH UNAVAILABLE (${args.searchError}). Do not invent sources: fall back to the local corpus at ` +
++      `${args.corpus}, and say plainly which claims are corpus-only`
++    );
++  }
++  const hits = args.hits ?? [];
++  if (!hits.length) {
++    return `search returned no results. Do not invent sources: fall back to the local corpus at ${args.corpus} and say so`;
++  }
++  const named = args.provider ? ` (${args.provider})` : "";
++  if (hits.some((h) => (h.content ?? "").trim())) {
++    return (
++      `these candidates found by web search${named} — each carries the beginning of its page text, so do not fetch them again; ` +
++      `cite only these URLs:\n` +
++      formatHits(hits)
++    );
++  }
++  return (
++    `these candidates found by web search${named} — fetch at most 6 of them with curl and cite only the URLs you actually read:\n` +
++    formatHits(hits)
++  );
++}
++
++HANDLERS[SOP5] = {
++  frame: async (p) => {
++    const out = await p.agent(
++      `Frame a decision question before any evidence is gathered.\n\nQuestion: ${p.input.question}\n\n` +
++        `Reply in at most 10 lines: (1) the three sub-questions that actually decide this; (2) the evidence that would change the answer; ` +
++        `(3) what would make this undecidable. No preamble, no restating the question.`,
++      { tools: "read" },
++    );
++    return { done: clip(out.split("\n").find((l) => l.trim()) ?? "Framed", 120), data: { frame: clip(out, 3000) } };
++  },
++
++  gather: async (p) => {
++    const mode = gatherSourceMode(String(p.input.sources));
++    const corpus = String(p.input.corpus);
++    const filter = domainFilter(String(p.input.include ?? ""), String(p.input.exclude ?? ""));
++    let hits: SearchHit[] = [];
++    let searchError: string | undefined;
++    let provider: "firecrawl" | "brave" | undefined;
++    if (mode === "search") {
++      provider = chooseSearchProvider(String(p.input.provider), {
++        firecrawl: process.env.FIRECRAWL_API_KEY,
++        brave: process.env.BRAVE_SEARCH_API_KEY,
++      });
++      try {
++        hits =
++          provider === "firecrawl"
++            ? await firecrawlSearch(String(p.input.question), { count: 5, apiKey: process.env.FIRECRAWL_API_KEY, filter })
++            : await braveSearch(String(p.input.question), { count: 5, apiKey: process.env.BRAVE_SEARCH_API_KEY, filter });
++      } catch (err) {
++        // A contradictory filter is a mistake in the run, not a dead provider: failing here keeps it
++        // from being reported as "search unavailable" and quietly answered from the corpus instead.
++        if (/mutually exclusive/.test((err as Error).message)) throw err;
++        searchError = (err as Error).message;
++      }
++    }
++    const sources = gatherSourcesPrompt({ mode, sources: String(p.input.sources).trim(), corpus, hits, searchError, provider });
++    const out = await p.agent(
++      `Gather evidence for this question. Every claim you keep must carry its source: a URL, or a file path from the corpus.\n\n` +
++        `Question: ${p.input.question}\nFrame:\n${p.data.frame}\n\n` +
++        `Sources: ${sources}\n\n` +
++        `Rules: quote, do not paraphrase into vagueness; if a source does not answer the question, say so instead of stretching it; ` +
++        `never invent a source, a URL or a number. At most 15 lines, each ending with its source.`,
++      // Reading the corpus means leaving the working directory on purpose, so this phase opts out of
++      // the repo guard while keeping every other read-only rule.
++      { tools: "readonly-bash", outside: true },
++    );
++    if (!out.trim()) throw Error("gather returned nothing — an evidence-free sweep is not a sweep");
++    return {
++      done: clip(out.split("\n").find((l) => l.trim()) ?? "Gathered", 120),
++      data: {
++        evidence: clip(out, 6000),
++        sources: clip(sources, 2000),
++        mode,
++        provider: provider ?? null,
++        withContent: hits.some((h) => (h.content ?? "").trim()),
++        // The prompt itself is clipped, so "every URL the run cites came from the search" cannot be
++        // checked against it once page text makes it long. This list is the checkable fact.
++        candidates: hits.map((h) => h.url),
++        filters: { include: filter.include, exclude: filter.exclude },
++      },
++    };
++  },
++
++  triangulate: async (p) => {
++    const out = await p.agent(
++      `Find what disagrees in this evidence, and what that changes.\n\nQuestion: ${p.input.question}\n\nEvidence:\n${p.data.evidence}\n\n` +
++        `Reply in at most 12 lines: (1) claims the sources agree on (and how many support each); (2) claims they contradict, and which source is more credible and why; ` +
++        `(3) what is simply missing. Cite the source you mean each time. Do not add evidence that is not above.`,
++      { tools: "read" },
++    );
++    return { done: clip(out.split("\n").find((l) => l.trim()) ?? "Triangulated", 120), data: { triangulation: clip(out, 4000) } };
++  },
++
++  decide: async (p) => {
++    const out = await p.agent(
++      `Produce the decision, with criteria stated before the verdict.\n\nQuestion: ${p.input.question}\n\n` +
++        `Evidence:\n${p.data.evidence}\n\nWhat disagrees:\n${p.data.triangulation}\n\n` +
++        `Reply in at most 20 lines: (1) CRITERIA: at most 4, each with its weight and why it matters for one person's workforce; ` +
++        `(2) a short table of the options against the criteria; (3) RECOMMENDATION with confidence high/medium/low; ` +
++        `(4) what would have to be true for the recommendation to be wrong. No padding.\n` +
++        `Then exactly one final line:\n` +
++        `PLAIN: <one sentence a non-engineer understands>`,
++      { tools: "read" },
++    );
++    const plain = (out.split("\n").reverse().find((l) => /^\s*PLAIN:/i.test(l)) ?? "").replace(/^\s*PLAIN:\s*/i, "").trim();
++    return { done: plain ? clip(plain, 240) : "Decided", data: { decision: clip(out, 6000), plain: clip(plain, 400) } };
++  },
++
++  approve: async () => {
++    throw Error("approval phases run in the engine");
++  },
++
++  publish: async (p) => {
++    const slug = String(p.input.question)
++      .toLowerCase()
++      .replace(/[^a-z0-9]+/g, "-")
++      .replace(/^-|-$/g, "")
++      .slice(0, 60);
++    const dir = `${process.env.DPI_HOME ?? `${process.env.HOME ?? "."}/.capstan`}/briefs`;
++    const path = `${dir}/${slug || "brief"}.md`;
++    const body = [
++      `# ${p.input.question}`,
++      "",
++      `SOP 5 run #${p.run.n}, approved by you. Sources: ${p.input.sources}.`,
++      "",
++      "## Framing",
++      "",
++      String(p.data.frame ?? ""),
++      "",
++      "## Evidence",
++      "",
++      String(p.data.evidence ?? ""),
++      "",
++      "## Where the sources disagree",
++      "",
++      String(p.data.triangulation ?? ""),
++      "",
++      "## Decision",
++      "",
++      String(p.data.decision ?? ""),
++      "",
++      "---",
++      "",
++      `Written by SOP 5 at ${new Date(p.now()).toISOString()}. Every claim above carries the source the phase cited; nothing outside these sections was inferred.`,
++      "",
++    ].join("\n");
++    await p.exec(`mkdir -p ${q(dir)}`, "mkdir -p briefs/");
++    await p.exec(
++      `python3 -c 'import sys,pathlib; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])' ${q(path)} ${q(body)}`,
++      `write briefs/${slug || "brief"}.md`,
++    );
++    await p.saveState(`/${RESULT_ROOT}/sop5`, {
++      run: p.run.n,
++      question: String(p.input.question).slice(0, 300),
++      file: path,
++      at: new Date(p.now()).toISOString(),
++    });
++    return { done: `Brief written to ${path}` };
++  },
++};
++
++// ------------------------------------------------------------------ branch cleanup: the first consumer of the gate
++// Every SOP 1 run leaves its `sop1/issue-N` branch behind, merged and useless. Deleting a branch is a
++// Tier-3 action — reversible on the remote, destructive to somebody's work in progress — so this job is
++// two phases: one that names exactly which branches are merged, and one that deletes them as a single
++// command the engine classifies and parks. The person sees the targets before anything is deleted.
++const CLEANUP = "branch-cleanup";
++
++JOB_DEFS.push({
++  id: CLEANUP,
++  title: "Branch cleanup",
++  summary: "Find the sop1/* branches already merged into the base branch, then delete them — one command, parked for your approval.",
++  phases: [
++    { id: "list", label: "List", summary: "Name the merged sop1/* branches, and nothing else" },
++    {
++      id: "tidy",
++      label: "Delete",
++      summary: "Delete exactly the listed branches; the engine parks here for your decision",
++      kind: "escalate",
++      command: "git branch -D ${branches}",
++    },
++  ],
++  inputs: [{ name: "base", type: "string", default: "main", description: "The branch the sop1/* branches were merged into" }],
++  approval: false,
++  resultPath: `/${RESULT_ROOT}/branch-cleanup`,
++  seconds: 20,
++});
++
++HANDLERS[CLEANUP] = {
++  list: async (p) => {
++    const base = String(p.input.base);
++    const raw = await p.exec(
++      `git branch --merged ${q(base)} --format='%(refname:short)' 2>/dev/null | grep -E '^sop1/' || true`,
++      `list branches merged into ${base}`,
++    );
++    const branches = raw.split("\n").map((b) => b.trim()).filter(Boolean);
++    if (!branches.length) {
++      const data: Data = { branches: "", skipReason: `nothing merged into ${base} needs deleting` };
++      return { done: "No merged sop1/* branches — nothing to delete", data };
++    }
++    const data: Data = { branches: branches.join(" ") };
++    return { done: `${branches.length} merged branches — ${branches.join(", ")}`, data };
++  },
++};
+diff --git a/apps/dpi-backend/tests/sop5.test.ts b/apps/dpi-backend/tests/sop5.test.ts
+new file mode 100644
+index 0000000..1b8be46
+--- /dev/null
++++ b/apps/dpi-backend/tests/sop5.test.ts
+@@ -0,0 +1,26 @@
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { JOB_DEFS, resolveJobInput, jobDef } from "../src/jobs.js";
++
++// The SOP jobs are example recipes now: a test that uses them asks for them.
++import "../src/recipes/examples.js";
++
++test("SOP 5 defaults its local corpus to the canonical workspace wiki", () => {
++  const sop5 = JOB_DEFS.find((job) => job.id === "sop5-research-sweep");
++  const corpus = sop5?.inputs.find((input) => input.name === "corpus");
++
++  assert.equal(corpus?.default, "wiki");
++});
++
++test("SOP 5 accepts an empty domain filter, because 'no filter' is a value and not a mistake", () => {
++  const def = jobDef("sop5-research-sweep")!;
++  const bare = resolveJobInput(def, { question: "q", sources: "search" });
++  assert.equal(bare.include, "");
++  assert.equal(bare.exclude, "");
++
++  const set = resolveJobInput(def, { question: "q", sources: "search", exclude: "reddit.com,youtube.com" });
++  assert.equal(set.exclude, "reddit.com,youtube.com");
++
++  // Every other string input keeps the old contract.
++  assert.throws(() => resolveJobInput(def, { question: "   ", sources: "search" }), /non-empty string/);
++});
+-- 
+2.56.1
+

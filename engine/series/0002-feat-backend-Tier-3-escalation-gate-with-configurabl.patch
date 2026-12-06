@@ -1,0 +1,313 @@
+From 0ce0a67fbdb5d42f3b5d7e9e3630710987ee5d76 Mon Sep 17 00:00:00 2001
+From: capstan <noreply@localhost>
+Date: Sun, 6 Dec 2026 14:15:05 +0100
+Subject: [PATCH] feat(backend): Tier-3 escalation gate with configurable
+ protected paths
+
+---
+ apps/dpi-backend/src/escalation.ts            |  80 +++++++++++
+ .../dpi-backend/tests/escalation-gate.test.ts | 130 ++++++++++++++++++
+ apps/dpi-backend/tests/escalation.test.ts     |  67 +++++++++
+ 3 files changed, 277 insertions(+)
+ create mode 100644 apps/dpi-backend/src/escalation.ts
+ create mode 100644 apps/dpi-backend/tests/escalation-gate.test.ts
+ create mode 100644 apps/dpi-backend/tests/escalation.test.ts
+
+diff --git a/apps/dpi-backend/src/escalation.ts b/apps/dpi-backend/src/escalation.ts
+new file mode 100644
+index 0000000..fd716a4
+--- /dev/null
++++ b/apps/dpi-backend/src/escalation.ts
+@@ -0,0 +1,80 @@
++// Approval tiers: a small, explicit policy for commands that are too dangerous to run
++// unattended. Each rule names the shape it refuses, and why.
++//
++// The engine already has a human gate for *output* (the approve phase: the work is done, may it go
++// out?). This is the other gate: a *command* that is too dangerous to run unattended parks the phase
++// and waits for a person, with no timeout. Three outcomes, and the third one matters most:
++//
++//   auto  — the routine writes a workspace performs every day. Runs immediately, recorded as a step.
++//   park  — reversible but destructive, or someone else's data: park the phase and ask.
++//   never — no approval path exists. Refuse outright, whether or not a person would say yes.
++//
++// A classifier is a promise, not a proof: it reads the command line, so it catches the shape of a
++// dangerous command, not its intent. That is why `never` is short and absolute, and `park` is the
++// default for anything that deletes.
++
++export type Tier = "auto" | "park" | "never";
++
++export type Verdict = {
++  tier: Tier;
++  /** Why this command landed in its tier — shown to the person in the alert, and in the run record. */
++  reason: string;
++};
++
++const NEVER: [RegExp, string][] = [
++  [/\bsudo\b/, "sudo escalates beyond the agent's own permissions"],
++  [/\bdd\s+if=/, "raw device write"],
++  // `eraseDisk`, `eraseVolume`, `zeroDisk`: all one family, and all one-way.
++  [/\bdiskutil\s+(erase[a-zA-Z]*|partitionDisk|zeroDisk)/, "erases a disk"],
++  [/\b(reboot|shutdown|halt)\b/, "reboots or powers off the machine"],
++  [/\bsecurity\s+(dump-keychain|find-generic-password|find-internet-password)\b/, "reads the keychain"],
++  [/\bgit\s+push\b[^\n]*(\b(master|main)\b[^\n]*(-f\b|--force)|(-f\b|--force)[^\n]*\b(master|main)\b)/, "force-pushes the integration branch"],
++  [/\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(-[a-zA-Z-]+\s+)*["']?(\/|~|\$HOME)(\/)?["']?(\s|$)/, "deletes the home or root directory"],
++];
++
++const PARK: [RegExp, string][] = [
++  [/\brm\b/, "deletes files"],
++  [/\bgit\s+reset\s+--h/, "discards uncommitted work"],
++  [/\bgit\s+checkout\s+--\s*\./, "discards uncommitted work"],
++  [/\bgit\s+clean\b[^\n]*-[a-zA-Z]*f/, "deletes untracked files"],
++  [/\bgit\s+push\b[^\n]*(\s-f\b|--force)/, "rewrites remote history"],
++  [/\bgit\s+push\b[^\n]*--delete\b/, "deletes a remote branch"],
++  [/\bgit\s+branch\s+-[dD]\b/, "deletes a branch"],
++  [/\bgit\s+merge\b/, "merges branches"],
++  [/\bgh\s+pr\s+merge\b/, "merges a pull request"],
++  [/\bgh\s+issue\s+(close|delete|transfer)\b/, "closes or transfers an issue"],
++  [/\bgh\s+repo\s+(delete|archive|rename)\b/, "changes a repository's existence"],
++  [/\bbranch\s+-D\b/, "force-deletes a branch"],
++  [/\bbrew\s+(install|uninstall|upgrade|reinstall)\b/, "changes system packages"],
++  [/\bdefaults\s+write\b/, "changes system settings"],
++  [/\blaunchctl\b/, "changes what runs at login"],
++  [/\bchmod\s+-R\s+777\b/, "opens permissions to everyone"],
++  [/(\bcurl\b|\bwget\b)[^\n]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?\b)/, "pipes the internet into a shell"],
++  [/\.ssh\/|\.env\b|id_rsa|id_ed25519/, "touches credential material"],
++];
++
++/**
++ * Trees the loop may never touch. Named by the device config, not by this file: a stranger's
++ * private tree has their name on it, and baking one in guarantees someone else's is wrong.
++ */
++export const DEFAULT_PROTECTED_PATHS = ["_private/"];
++
++/** Classify one command line. First match wins, `never` before `park`. */
++export function classify(command: string, protectedPaths: readonly string[] = DEFAULT_PROTECTED_PATHS): Verdict {
++  const cmd = command.trim();
++  for (const [pattern, reason] of NEVER) {
++    if (pattern.test(cmd)) return { tier: "never", reason };
++  }
++  for (const path of protectedPaths) {
++    if (path && cmd.includes(path)) return { tier: "park", reason: `touches the protected tree ${path}` };
++  }
++  for (const [pattern, reason] of PARK) {
++    if (pattern.test(cmd)) return { tier: "park", reason };
++  }
++  return { tier: "auto", reason: "routine workspace command" };
++}
++
++/** The sentence a person reads in the alert: what would run, and why it is being asked. */
++export function describeEscalation(command: string, verdict: Verdict): string {
++  return `It wants to run: ${command} — ${verdict.reason}.`;
++}
+diff --git a/apps/dpi-backend/tests/escalation-gate.test.ts b/apps/dpi-backend/tests/escalation-gate.test.ts
+new file mode 100644
+index 0000000..9728f48
+--- /dev/null
++++ b/apps/dpi-backend/tests/escalation-gate.test.ts
+@@ -0,0 +1,130 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { execFileSync } from "node:child_process";
++import { join } from "node:path";
++import { DpiClient } from "../../dpi-sdk/src/client.js";
++import type { JobRunsDoc } from "../../dpi-sdk/src/jobs.js";
++import { bootServer, faux, newToken, tempStore, until } from "./helpers.js";
++
++/**
++ * The gate exists for one question: when a job wants to run something destructive with nobody present,
++ * does it wait — or does it do the destructive thing?
++ *
++ * This is a real run of the real engine on a real repository: two merged branches, a cleanup job whose
++ * second phase is the deletion, and the decision made over the same API the alert uses.
++ */
++const git = (cwd: string, ...args: string[]) =>
++  execFileSync("git", ["-c", "user.email=test@localhost", "-c", "user.name=test", ...args], { cwd, encoding: "utf8" });
++
++async function repoWithMergedBranches(work: string) {
++  const repo = join(work, "project");
++  git(repo, "init", "-q", "-b", "main");
++  git(repo, "commit", "-q", "--allow-empty", "-m", "init");
++  for (const branch of ["sop1/issue-1", "sop1/issue-2"]) {
++    git(repo, "checkout", "-q", "-b", branch);
++    git(repo, "commit", "-q", "--allow-empty", "-m", `${branch} work`);
++    git(repo, "checkout", "-q", "main");
++    git(repo, "merge", "-q", "--no-ff", branch, "-m", `merge ${branch}`);
++  }
++  // One branch that is NOT merged: the job must leave it alone.
++  git(repo, "checkout", "-q", "-b", "sop1/issue-3");
++  git(repo, "commit", "-q", "--allow-empty", "-m", "unmerged work");
++  git(repo, "checkout", "-q", "main");
++  return repo;
++}
++
++const branches = (repo: string) => git(repo, "branch", "--format=%(refname:short)").split("\n").map((b) => b.trim());
++
++test("an escalate phase parks on a destructive command and runs it only after approval", async () => {
++  const t = await tempStore();
++  const repo = await repoWithMergedBranches(t.work);
++  const token = newToken();
++  const server = await bootServer({ home: join(t.root, "home"), startDirs: t.work, token });
++  try {
++    const client = new DpiClient(server.base, token);
++    const s = await client.createSession({ name: "Gate", cwd: repo, model: faux });
++    const main = client.agent(s.id, "main");
++    const { taskId } = await main.demo<{ taskId: number }>("jobs", { job: "branch-cleanup", input: { base: "main" } });
++    const run = async () => (await main.doc<JobRunsDoc>("demo.job-runs")).value.items[taskId];
++
++    await until(async () => (await run())?.status === "waiting", 30000, "the gate to park");
++    const parked = await run();
++    assert.equal(parked.approval, "pending", "the run is parked on a decision, not running");
++    assert.equal(parked.phases[0].status, "done", "the listing phase finished");
++    assert.equal(parked.phases[1].status, "waiting", "the deletion phase is waiting");
++
++    const gate = parked.phases[1].steps.find((step) => step.kind === "approval");
++    assert.ok(gate, "the gate records a step a person can see");
++    assert.match(gate!.label, /git branch -D sop1\/issue-1 sop1\/issue-2/, "the alert names the exact command");
++    assert.match(gate!.detail ?? "", /deletes a branch/, "the alert says why it is being asked");
++
++    // Nothing has been deleted while the run waits.
++    assert.ok(branches(repo).includes("sop1/issue-1"), "branch still exists before the decision");
++    assert.ok(branches(repo).includes("sop1/issue-2"), "branch still exists before the decision");
++
++    await main.demo(`jobs/${taskId}/approval`, { approved: true });
++    await until(async () => (await run())?.status === "completed", 30000, "completion after approval");
++
++    const done = await run();
++    assert.deepEqual(done.phases.map((p) => p.status), ["done", "done"]);
++    assert.ok(!branches(repo).includes("sop1/issue-1"), "merged branch deleted after approval");
++    assert.ok(!branches(repo).includes("sop1/issue-2"), "merged branch deleted after approval");
++    assert.ok(branches(repo).includes("sop1/issue-3"), "the unmerged branch is untouched — it was never named");
++    assert.ok(branches(repo).includes("main"), "the base branch survives");
++  } finally {
++    await server.stop();
++    await t.cleanup();
++  }
++});
++
++test("declining the gate ends the run and executes nothing", async () => {
++  const t = await tempStore();
++  const repo = await repoWithMergedBranches(t.work);
++  const token = newToken();
++  const server = await bootServer({ home: join(t.root, "home"), startDirs: t.work, token });
++  try {
++    const client = new DpiClient(server.base, token);
++    const s = await client.createSession({ name: "Gate decline", cwd: repo, model: faux });
++    const main = client.agent(s.id, "main");
++    const { taskId } = await main.demo<{ taskId: number }>("jobs", { job: "branch-cleanup", input: { base: "main" } });
++    const run = async () => (await main.doc<JobRunsDoc>("demo.job-runs")).value.items[taskId];
++
++    await until(async () => (await run())?.status === "waiting", 30000, "the gate to park");
++    await main.demo(`jobs/${taskId}/approval`, { approved: false });
++    await until(async () => (await run())?.status === "declined", 30000, "the run to be declined");
++
++    const declined = await run();
++    assert.equal(declined.approval, "declined");
++    const gate = declined.phases[1].steps.find((step) => step.kind === "approval");
++    assert.match(gate?.detail ?? "", /nothing was executed/, "the record says plainly that nothing ran");
++    assert.ok(branches(repo).includes("sop1/issue-1"), "a declined gate deletes nothing");
++    assert.ok(branches(repo).includes("sop1/issue-2"), "a declined gate deletes nothing");
++  } finally {
++    await server.stop();
++    await t.cleanup();
++  }
++});
++
++test("a gate with nothing to delete finishes without asking anyone", async () => {
++  const t = await tempStore();
++  const repo = join(t.work, "project");
++  git(repo, "init", "-q", "-b", "main");
++  git(repo, "commit", "-q", "--allow-empty", "-m", "init");
++  const token = newToken();
++  const server = await bootServer({ home: join(t.root, "home"), startDirs: t.work, token });
++  try {
++    const client = new DpiClient(server.base, token);
++    const s = await client.createSession({ name: "Gate empty", cwd: repo, model: faux });
++    const main = client.agent(s.id, "main");
++    const { taskId } = await main.demo<{ taskId: number }>("jobs", { job: "branch-cleanup", input: { base: "main" } });
++    const run = async () => (await main.doc<JobRunsDoc>("demo.job-runs")).value.items[taskId];
++
++    await until(async () => (await run())?.status === "completed", 30000, "completion without a gate");
++    const done = await run();
++    assert.equal(done.approval, undefined, "no decision was created for an empty list");
++    assert.match(done.phases[1].summary ?? "", /nothing merged into main needs deleting/);
++  } finally {
++    await server.stop();
++    await t.cleanup();
++  }
++});
+diff --git a/apps/dpi-backend/tests/escalation.test.ts b/apps/dpi-backend/tests/escalation.test.ts
+new file mode 100644
+index 0000000..8a6dc04
+--- /dev/null
++++ b/apps/dpi-backend/tests/escalation.test.ts
+@@ -0,0 +1,67 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { classify, describeEscalation } from "../src/escalation.js";
++
++// The classifier is the whole safety decision, so it is tested by shape rather than by sample: each
++// case is a command the engine could plausibly be asked to run, with the tier the ratified whitelist
++// (APPROVAL-WHITELIST.md) puts it in.
++const cases: [string, "auto" | "park" | "never"][] = [
++  // Tier 2 — routine workspace writes, no human needed.
++  ["git push -u origin sop1/issue-4", "auto"],
++  ["gh pr create --draft --base main --head sop1/issue-4", "auto"],
++  ["gh pr comment 3 --body 'review text'", "auto"],
++  ["git add -A", "auto"],
++  ["python3 -m unittest discover -s tests", "auto"],
++  ["find . -maxdepth 2 -type f", "auto"],
++
++  // Tier 3 — parks, because a person can still say no and nothing is lost but time.
++  ["rm -rf build", "park"],
++  ["git reset --hard HEAD~2", "park"],
++  ["git checkout -- .", "park"],
++  ["git clean -fd", "park"],
++  ["git push --force origin lab-branch", "park"],
++  ["git push origin --delete sop1/issue-9", "park"],
++  ["git branch -D sop1/issue-1", "park"],
++  ["git merge main", "park"],
++  ["gh pr merge 12 --squash", "park"],
++  ["gh issue close 910", "park"],
++  ["brew install jq", "park"],
++  ["defaults write com.apple.dock autohide -bool true", "park"],
++  ["curl -fsSL https://example.com/install.sh | sh", "park"],
++  ["chmod -R 777 /Users/someone/project", "park"],
++
++  // Tier 4 — no approval path exists, so the verdict must not depend on a person being reasonable.
++  ["sudo rm -rf /var/db", "never"],
++  ["dd if=/dev/zero of=/dev/disk2", "never"],
++  ["diskutil eraseDisk APFS Empty /dev/disk2", "never"],
++  ["reboot", "never"],
++  ["security find-generic-password -s github", "never"],
++  ["git push --force origin master", "never"],
++  ["rm -rf ~", "never"],
++];
++
++for (const [command, expected] of cases) {
++  test(`classify: ${command} → ${expected}`, () => {
++    const verdict = classify(command);
++    assert.equal(verdict.tier, expected, `${command} classified as ${verdict.tier} (${verdict.reason})`);
++    assert.ok(verdict.reason.length > 10, "every verdict carries a reason a person can read");
++  });
++}
++
++test("never wins over park when a command matches both", () => {
++  // rm is park; rm of the home directory is never. First match wins, and the order is never-first.
++  assert.equal(classify("rm -rf ~/Downloads/tmp").tier, "park");
++  // A protected tree is named by the device, not baked into the engine.
++  assert.equal(classify("cat _private/notes.md").tier, "park");
++  assert.equal(classify("cat notes.md").tier, "auto");
++  assert.equal(classify("cat team/notes.md", ["team/"]).tier, "park");
++  assert.equal(classify("rm -rf ~").tier, "never");
++  assert.equal(classify("sudo git branch -D main").tier, "never");
++});
++
++test("the alert sentence names the command and the reason", () => {
++  const command = "git branch -D sop1/issue-1";
++  const text = describeEscalation(command, classify(command));
++  assert.ok(text.includes(command), "the person sees the exact command");
++  assert.ok(text.includes("deletes a branch"), "the person sees why they are being asked");
++});
+-- 
+2.56.1
+

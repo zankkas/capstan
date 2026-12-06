@@ -1,0 +1,42 @@
+# A board that already speaks its own words declares them here.
+#
+# Copy to the workspace root as `capstan.toml`, or point at it with
+# `--config`. Every key is optional except the ones you need: capstan falls
+# back to `Todo` / `In Progress` / `Done` and the `run` label, which is what a
+# freshly created GitHub Project already has.
+#
+# The rule this file exists for: a live board is mapped, never renamed.
+# Renaming `Ready` to `Todo` is a migration with values in it; mapping is a
+# line in a file.
+
+[tracker]
+owner = "<owner>"
+number = 1
+repo = "<owner/repo>"
+
+# The single-select field the loop sets state on, and the label that marks a
+# mirror apart from a roadmap issue.
+field = "Status"
+label = "run"
+
+# One option per state the loop knows. Use the board's exact wording,
+# including case: option names are written back verbatim.
+[tracker.states]
+todo = "Ready"
+in_progress = "In progress"
+done = "Done"
+
+# The loop's parameters. Every key is optional; these are the defaults that a
+# first install gets, with the repos named.
+[loop]
+workspace = "."
+state = "~/.capstan/loop"       # the wake ledger; one file for the unit and your shell
+repos = ["<owner/repo>"]
+schedule = "every 15 minutes"   # stored for the supervisor to render
+budget = 0.05                   # the most one tick may spend deciding
+judge = "rules"                 # rules | model | external
+job = "release-check"           # or "sop1-proof-of-fix" when recipes = true
+recipes = false                 # set true to register the optional SOP recipes (DPI_RECIPES=1)
+engine = "http://127.0.0.1:4780"
+session = "capstan"
+model = "openrouter/z-ai/glm-5.3-flash"  # or "faux/echo" for offline smoke runs

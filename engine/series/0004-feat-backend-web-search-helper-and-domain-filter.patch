@@ -1,0 +1,470 @@
+From 75eaf138c41a64219e651b50d8fa7ee629a6b039 Mon Sep 17 00:00:00 2001
+From: capstan <noreply@localhost>
+Date: Sun, 6 Dec 2026 14:15:05 +0100
+Subject: [PATCH] feat(backend): web search helper and domain filter
+
+---
+ apps/dpi-backend/src/search.ts        | 208 +++++++++++++++++++++++
+ apps/dpi-backend/tests/search.test.ts | 235 ++++++++++++++++++++++++++
+ 2 files changed, 443 insertions(+)
+ create mode 100644 apps/dpi-backend/src/search.ts
+ create mode 100644 apps/dpi-backend/tests/search.test.ts
+
+diff --git a/apps/dpi-backend/src/search.ts b/apps/dpi-backend/src/search.ts
+new file mode 100644
+index 0000000..d85951f
+--- /dev/null
++++ b/apps/dpi-backend/src/search.ts
+@@ -0,0 +1,208 @@
++// Web search for the research sweep (SOP 5).
++//
++// The orchestrator pre-fetches candidates and hands them to the gather subagent: the set of
++// sources then belongs to the run, not to the model's memory. That is what makes the phase
++// testable (a planted response is the whole test) and what keeps "never invent a source"
++// enforceable — the prompt can only cite what came back here, and an unavailable search says
++// so instead of being papered over.
++
++export interface SearchHit {
++  title: string;
++  url: string;
++  description: string;
++  /** Page text, when the provider returns it in the same call (Firecrawl scrape). */
++  content?: string;
++}
++
++type FetchLike = (url: string, init: {
++  headers: Record<string, string>;
++  signal?: AbortSignal;
++  method?: string;
++  body?: string;
++}) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
++
++export const BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
++export const FIRECRAWL_ENDPOINT = "https://api.firecrawl.dev/v2/search";
++
++export interface DomainFilter {
++  include: string[];
++  exclude: string[];
++}
++
++/** Empty filter, so callers can pass one unconditionally. */
++export const NO_FILTER: DomainFilter = { include: [], exclude: [] };
++
++/**
++ * Hostnames only: a pasted URL, a path, a trailing dot or a stray comma all end up as the domain
++ * the API expects, because a filter that silently matches nothing looks exactly like a filter that
++ * works — the run just returns worse sources and no one is told.
++ */
++export function splitDomains(raw: string | string[] | undefined): string[] {
++  const parts = Array.isArray(raw) ? raw : String(raw ?? "").split(/[,\s]+/);
++  const out: string[] = [];
++  for (const part of parts) {
++    let d = String(part ?? "").trim().toLowerCase();
++    if (!d) continue;
++    d = d.replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/[/?#].*$/, "").replace(/\.+$/, "");
++    if (!d || d.includes(" ")) continue;
++    if (!out.includes(d)) out.push(d);
++  }
++  return out;
++}
++
++export function domainFilter(include?: string | string[], exclude?: string | string[]): DomainFilter {
++  return { include: splitDomains(include), exclude: splitDomains(exclude) };
++}
++
++/** Firecrawl forbids both at once, so refuse here rather than letting the API answer with less. */
++export function assertFilterUsable(f: DomainFilter): void {
++  if (f.include.length && f.exclude.length) {
++    throw Error("include and exclude domains are mutually exclusive — pick one, then run again");
++  }
++}
++
++/** Brave takes the same restriction as query operators; several includes are ORed, never ANDed. */
++export function bravedQuery(query: string, f: DomainFilter = NO_FILTER): string {
++  const parts = [query.trim()];
++  if (f.include.length === 1) parts.push(`site:${f.include[0]}`);
++  else if (f.include.length > 1) parts.push(`(${f.include.map((d) => `site:${d}`).join(" OR ")})`);
++  for (const d of f.exclude) parts.push(`-site:${d}`);
++  return parts.filter(Boolean).join(" ");
++}
++
++export function braveUrl(query: string, count: number, f: DomainFilter = NO_FILTER): string {
++  const url = new URL(BRAVE_ENDPOINT);
++  url.searchParams.set("q", bravedQuery(query, f));
++  url.searchParams.set("count", String(count));
++  url.searchParams.set("safesearch", "moderate");
++  return url.toString();
++}
++
++/** Pull web results out of a Brave payload; anything malformed is dropped, never guessed. */
++export function parseHits(payload: unknown, limit: number): SearchHit[] {
++  const rows = (payload as { web?: { results?: unknown } } | null)?.web?.results;
++  if (!Array.isArray(rows)) return [];
++  const hits: SearchHit[] = [];
++  for (const row of rows) {
++    if (!row || typeof row !== "object") continue;
++    const { title, url, description } = row as Record<string, unknown>;
++    if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
++    hits.push({
++      title: typeof title === "string" && title.trim() ? title.trim() : url,
++      url,
++      description: typeof description === "string" ? description.replace(/<[^>]+>/g, "").trim() : "",
++    });
++    if (hits.length >= limit) break;
++  }
++  return hits;
++}
++
++export async function braveSearch(
++  query: string,
++  opts: { apiKey?: string; count?: number; fetchImpl?: FetchLike; timeoutMs?: number; filter?: DomainFilter } = {},
++): Promise<SearchHit[]> {
++  const apiKey = (opts.apiKey ?? "").trim();
++  if (!apiKey) throw Error("BRAVE_SEARCH_API_KEY is not set");
++  const count = opts.count ?? 5;
++  const filter = opts.filter ?? NO_FILTER;
++  assertFilterUsable(filter);
++  const fetchImpl = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 8000);
++  try {
++    const res = await fetchImpl(braveUrl(query, count, filter), {
++      headers: { Accept: "application/json", "X-Subscription-Token": apiKey },
++      signal: controller.signal,
++    });
++    if (!res.ok) throw Error(`Brave search returned HTTP ${res.status}`);
++    return parseHits(await res.json(), count);
++  } finally {
++    clearTimeout(timer);
++  }
++}
++
++/** Render hits for the prompt. Only what the API returned can appear in this list. */
++export function formatHits(hits: SearchHit[], contentChars = 1200): string {
++  return hits
++    .map((h, i) => {
++      const head = `${i + 1}. ${h.title} — ${h.url}${h.description ? `\n   ${h.description}` : ""}`;
++      const text = (h.content ?? "").trim();
++      if (!text) return head;
++      // Content is cut, never summarised: the model must see the provider's words, not a paraphrase
++      // produced here, or "the run found this" stops being checkable.
++      const cut = text.length > contentChars ? `${text.slice(0, contentChars)}…` : text;
++      return `${head}\n   PAGE TEXT: ${cut}`;
++    })
++    .join("\n");
++}
++
++/**
++ * Firecrawl answers the same question as Brave and adds the page text in the same call, which is
++ * the difference that matters for a sweep: Brave returns 150-300 char snippets, so a phase that
++ * needs to read the page must fetch again and the "one bounded request" rule breaks.
++ * Errors throw rather than returning [], so a dead provider is never mistaken for "no results".
++ */
++export function firecrawlBody(query: string, count: number, withContent: boolean, filter: DomainFilter = NO_FILTER): string {
++  assertFilterUsable(filter);
++  return JSON.stringify({
++    query,
++    limit: count,
++    ...(withContent ? { scrapeOptions: { formats: [{ type: "markdown" }], onlyMainContent: true } } : {}),
++    ...(filter.include.length ? { includeDomains: filter.include } : {}),
++    ...(filter.exclude.length ? { excludeDomains: filter.exclude } : {}),
++  });
++}
++
++/** Pull web results out of a Firecrawl payload; malformed rows are dropped, never guessed. */
++export function parseFirecrawlHits(payload: unknown, limit: number): SearchHit[] {
++  const web = (payload as { data?: { web?: unknown } } | null)?.data?.web;
++  if (!Array.isArray(web)) return [];
++  const hits: SearchHit[] = [];
++  for (const row of web) {
++    if (!row || typeof row !== "object") continue;
++    const { title, url, description, markdown } = row as Record<string, unknown>;
++    if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
++    const hit: SearchHit = {
++      title: typeof title === "string" && title.trim() ? title.trim() : url,
++      url,
++      description: typeof description === "string" ? description.replace(/<[^>]+>/g, "").trim() : "",
++    };
++    if (typeof markdown === "string" && markdown.trim()) hit.content = markdown.trim();
++    hits.push(hit);
++    if (hits.length >= limit) break;
++  }
++  return hits;
++}
++
++export async function firecrawlSearch(
++  query: string,
++  opts: { apiKey?: string; count?: number; fetchImpl?: FetchLike; timeoutMs?: number; withContent?: boolean; filter?: DomainFilter } = {},
++): Promise<SearchHit[]> {
++  const apiKey = (opts.apiKey ?? "").trim();
++  if (!apiKey) throw Error("FIRECRAWL_API_KEY is not set");
++  const count = opts.count ?? 5;
++  const withContent = opts.withContent ?? true;
++  const filter = opts.filter ?? NO_FILTER;
++  const fetchImpl = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
++  const controller = new AbortController();
++  // Scraping costs more time than ranking, so this ceiling is wider than Brave's 8s. It is still a
++  // ceiling: a phase that waits on the web must fail visibly, in seconds, not hang the sweep.
++  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 30000);
++  try {
++    const res = await fetchImpl(FIRECRAWL_ENDPOINT, {
++      method: "POST",
++      headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
++      body: firecrawlBody(query, count, withContent, filter),
++      signal: controller.signal,
++    });
++    if (!res.ok) throw Error(`Firecrawl search returned HTTP ${res.status}`);
++    const payload = await res.json();
++    if ((payload as { success?: boolean } | null)?.success === false) {
++      const msg = (payload as { error?: string } | null)?.error ?? "unknown error";
++      throw Error(`Firecrawl search failed: ${msg}`);
++    }
++    return parseFirecrawlHits(payload, count);
++  } finally {
++    clearTimeout(timer);
++  }
++}
+diff --git a/apps/dpi-backend/tests/search.test.ts b/apps/dpi-backend/tests/search.test.ts
+new file mode 100644
+index 0000000..2e9308b
+--- /dev/null
++++ b/apps/dpi-backend/tests/search.test.ts
+@@ -0,0 +1,235 @@
++// @ts-nocheck — executed by tsx; the .ts import specifier is not valid for tsc's node16 resolution.
++// SOP 5 gather must be able to find sources on the web without letting the model invent them.
++// The search runs in the orchestrator, so a planted response is the whole test.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import {
++  braveSearch,
++  bravedQuery,
++  braveUrl,
++  domainFilter,
++  firecrawlBody,
++  firecrawlSearch,
++  formatHits,
++  parseFirecrawlHits,
++  parseHits,
++  splitDomains,
++} from "../src/search.js";
++import { chooseSearchProvider, gatherSourceMode, gatherSourcesPrompt } from "../src/recipes/examples.js";
++
++// The SOP jobs are example recipes now: a test that uses them asks for them.
++import "../src/recipes/examples.js";
++
++const BRAVE_PAYLOAD = {
++  web: {
++    results: [
++      { title: "Alpine", url: "https://alpinelinux.org/", description: "Lightweight <strong>Linux</strong> setup" },
++      { title: "No URL", description: "dropped, no url field" },
++      { title: "Not web", url: "file:///etc/passwd", description: "dropped, not http" },
++      { title: "Arch ARM", url: "https://archlinuxarm.org/", description: "" },
++    ],
++  },
++};
++
++test("gatherSourceMode: 'search'/'web' select search; urls and corpus keep their meaning", () => {
++  assert.equal(gatherSourceMode("search"), "search");
++  assert.equal(gatherSourceMode(" WEB "), "search");
++  assert.equal(gatherSourceMode("local"), "corpus");
++  assert.equal(gatherSourceMode(""), "corpus");
++  assert.equal(gatherSourceMode("https://a.example,https://b.example"), "urls");
++});
++
++test("parseHits keeps only http(s) results and strips markup", () => {
++  const hits = parseHits(BRAVE_PAYLOAD, 10);
++  assert.deepEqual(hits.map((h) => h.url), ["https://alpinelinux.org/", "https://archlinuxarm.org/"]);
++  assert.equal(hits[0].description, "Lightweight Linux setup");
++});
++
++test("parseHits honours the limit and survives a malformed payload", () => {
++  assert.equal(parseHits(BRAVE_PAYLOAD, 1).length, 1);
++  assert.deepEqual(parseHits({ web: {} }, 5), []);
++  assert.deepEqual(parseHits(null, 5), []);
++});
++
++test("braveUrl carries the query and the count", () => {
++  const url = new URL(braveUrl("surface pro x linux", 5));
++  assert.equal(url.searchParams.get("q"), "surface pro x linux");
++  assert.equal(url.searchParams.get("count"), "5");
++});
++
++test("braveSearch refuses to run without a key instead of silently returning nothing", async () => {
++  await assert.rejects(() => braveSearch("anything", {}), /BRAVE_SEARCH_API_KEY is not set/);
++});
++
++test("braveSearch sends the token header and parses the planted response", async () => {
++  let seen: { url: string; headers: Record<string, string> } | null = null;
++  const fetchImpl = async (url: string, init: { headers: Record<string, string> }) => {
++    seen = { url, headers: init.headers };
++    return { ok: true, status: 200, json: async () => BRAVE_PAYLOAD };
++  };
++  const hits = await braveSearch("alpine", { apiKey: "test-key", count: 2, fetchImpl });
++  assert.equal(hits.length, 2);
++  assert.equal(seen.headers["X-Subscription-Token"], "test-key");
++  assert.match(seen.url, /count=2/);
++});
++
++test("braveSearch surfaces an HTTP failure as an error the phase can fall back from", async () => {
++  const fetchImpl = async () => ({ ok: false, status: 429, json: async () => ({}) });
++  await assert.rejects(() => braveSearch("alpine", { apiKey: "k", fetchImpl }), /HTTP 429/);
++});
++
++test("the prompt names the candidates when search worked", () => {
++  const prompt = gatherSourcesPrompt({
++    mode: "search",
++    sources: "search",
++    corpus: "/tmp/corpus",
++    hits: [{ title: "Alpine", url: "https://alpinelinux.org/", description: "Lightweight Linux setup" }],
++  });
++  assert.match(prompt, /https:\/\/alpinelinux\.org\//);
++  assert.match(prompt, /at most 6/);
++});
++
++test("the prompt refuses invention when search failed or returned nothing", () => {
++  const failed = gatherSourcesPrompt({ mode: "search", sources: "search", corpus: "/tmp/corpus", searchError: "BRAVE_SEARCH_API_KEY is not set" });
++  assert.match(failed, /SEARCH UNAVAILABLE/);
++  assert.match(failed, /Do not invent sources/);
++  assert.match(failed, /\/tmp\/corpus/);
++
++  const empty = gatherSourcesPrompt({ mode: "search", sources: "search", corpus: "/tmp/corpus", hits: [] });
++  assert.match(empty, /no results/);
++  assert.match(empty, /Do not invent sources/);
++});
++
++test("formatHits numbers results and never adds anything that was not returned", () => {
++  const text = formatHits([{ title: "A", url: "https://a.example/", description: "" }]);
++  assert.equal(text, "1. A — https://a.example/");
++});
++
++// --- Firecrawl: same refusal contract, plus page text in the same call -------------------------
++
++const FIRECRAWL_PAYLOAD = {
++  success: true,
++  data: {
++    web: [
++      { title: "Tavily", url: "https://tavily.com/", description: "Search API <em>for agents</em>", markdown: "# Tavily\nRaw content in one call." },
++      { title: "No URL", description: "dropped" },
++      { title: "Not web", url: "javascript:alert(1)", markdown: "dropped, not http" },
++      { title: "Firecrawl", url: "https://firecrawl.dev/", description: "", markdown: "" },
++    ],
++  },
++  creditsUsed: 4,
++};
++
++test("parseFirecrawlHits keeps http(s) rows, carries markdown, and honours the limit", () => {
++  const hits = parseFirecrawlHits(FIRECRAWL_PAYLOAD, 10);
++  assert.deepEqual(hits.map((h) => h.url), ["https://tavily.com/", "https://firecrawl.dev/"]);
++  assert.equal(hits[0].description, "Search API for agents");
++  assert.match(hits[0].content ?? "", /Raw content in one call/);
++  assert.equal(hits[1].content, undefined, "empty markdown must not become a content claim");
++  assert.equal(parseFirecrawlHits(FIRECRAWL_PAYLOAD, 1).length, 1);
++  assert.deepEqual(parseFirecrawlHits({ success: true, data: {} }, 5), []);
++  assert.deepEqual(parseFirecrawlHits(null, 5), []);
++});
++
++test("firecrawlSearch refuses to run without a key", async () => {
++  await assert.rejects(() => firecrawlSearch("anything", {}), /FIRECRAWL_API_KEY is not set/);
++});
++
++test("firecrawlSearch posts the query with scrape formats and parses the planted response", async () => {
++  let seen: { url: string; init: { headers: Record<string, string>; method?: string; body?: string } } | null = null;
++  const fetchImpl = async (url: string, init: { headers: Record<string, string>; method?: string; body?: string }) => {
++    seen = { url, init };
++    return { ok: true, status: 200, json: async () => FIRECRAWL_PAYLOAD };
++  };
++  const hits = await firecrawlSearch("web search api", { apiKey: "fc-test", count: 2, fetchImpl });
++  assert.equal(hits.length, 2);
++  assert.match(seen!.url, /api\.firecrawl\.dev\/v2\/search$/);
++  assert.equal(seen!.init.method, "POST");
++  assert.equal(seen!.init.headers.Authorization, "Bearer fc-test");
++  const body = JSON.parse(seen!.init.body ?? "{}");
++  assert.equal(body.query, "web search api");
++  assert.equal(body.limit, 2);
++  assert.deepEqual(body.scrapeOptions.formats, [{ type: "markdown" }]);
++});
++
++test("firecrawlSearch treats success:false and HTTP errors as failures, never as no results", async () => {
++  const failedBody = async () => ({ ok: true, status: 200, json: async () => ({ success: false, error: "Insufficient credits" }) });
++  await assert.rejects(() => firecrawlSearch("q", { apiKey: "k", fetchImpl: failedBody }), /Insufficient credits/);
++
++  const http429 = async () => ({ ok: false, status: 429, json: async () => ({}) });
++  await assert.rejects(() => firecrawlSearch("q", { apiKey: "k", fetchImpl: http429 }), /HTTP 429/);
++});
++
++test("chooseSearchProvider prefers Firecrawl only when its key exists, and honours an explicit request", () => {
++  assert.equal(chooseSearchProvider("auto", { firecrawl: "fc-1", brave: "bsa" }), "firecrawl");
++  assert.equal(chooseSearchProvider("auto", { brave: "bsa" }), "brave");
++  assert.equal(chooseSearchProvider("", { firecrawl: "fc-1" }), "firecrawl");
++  assert.equal(chooseSearchProvider("brave", { firecrawl: "fc-1", brave: "bsa" }), "brave");
++  assert.equal(chooseSearchProvider("firecrawl", { brave: "bsa" }), "firecrawl");
++});
++
++test("the prompt stops asking for a second fetch when the provider already returned page text", () => {
++  const prompt = gatherSourcesPrompt({
++    mode: "search",
++    sources: "search",
++    corpus: "/tmp/corpus",
++    provider: "firecrawl",
++    hits: [{ title: "Tavily", url: "https://tavily.com/", description: "API", content: "Raw page text." }],
++  });
++  assert.match(prompt, /do not fetch them again/);
++  assert.match(prompt, /\(firecrawl\)/);
++  assert.match(prompt, /Raw page text\./);
++
++  const bravePrompt = gatherSourcesPrompt({
++    mode: "search",
++    sources: "search",
++    corpus: "/tmp/corpus",
++    provider: "brave",
++    hits: [{ title: "Alpine", url: "https://alpinelinux.org/", description: "" }],
++  });
++  assert.match(bravePrompt, /at most 6/);
++  assert.doesNotMatch(bravePrompt, /do not fetch them again/);
++});
++
++test("formatHits marks page text and truncates without paraphrasing", () => {
++  const text = formatHits([{ title: "A", url: "https://a.example/", description: "", content: "x".repeat(10) }], 4);
++  assert.match(text, /PAGE TEXT: xxxx…/);
++});
++
++// --- domain filters: the source policy must travel with the run ---------------------------------
++
++test("splitDomains reduces pasted URLs to hostnames and drops noise", () => {
++  assert.deepEqual(splitDomains("https://www.Reddit.com/r/linux, youtube.com/watch?v=1"), ["reddit.com", "youtube.com"]);
++  assert.deepEqual(splitDomains("github.com github.com."), ["github.com"]);
++  assert.deepEqual(splitDomains(""), []);
++  assert.deepEqual(splitDomains(undefined), []);
++  assert.deepEqual(splitDomains(["exa.ai", "https://exa.ai/docs"]), ["exa.ai"]);
++});
++
++test("firecrawlBody carries the filter and refuses to carry both halves", () => {
++  const body = JSON.parse(firecrawlBody("q", 5, true, domainFilter("", "reddit.com, youtube.com")));
++  assert.deepEqual(body.excludeDomains, ["reddit.com", "youtube.com"]);
++  assert.equal(body.includeDomains, undefined);
++
++  const only = JSON.parse(firecrawlBody("q", 5, false, domainFilter("github.com", "")));
++  assert.deepEqual(only.includeDomains, ["github.com"]);
++  assert.equal(only.scrapeOptions, undefined);
++
++  assert.throws(() => firecrawlBody("q", 5, true, domainFilter("github.com", "reddit.com")), /mutually exclusive/);
++});
++
++test("bravedQuery turns the filter into operators instead of silently ignoring it", () => {
++  assert.equal(bravedQuery("alpine 3.20", domainFilter("", "reddit.com,youtube.com")), "alpine 3.20 -site:reddit.com -site:youtube.com");
++  assert.equal(bravedQuery("alpine", domainFilter("github.com", "")), "alpine site:github.com");
++  assert.equal(bravedQuery("alpine", domainFilter("github.com,alpinelinux.org", "")), "alpine (site:github.com OR site:alpinelinux.org)");
++  assert.equal(bravedQuery("alpine"), "alpine");
++});
++
++test("both providers refuse a contradictory filter before spending a request", async () => {
++  const filter = domainFilter("github.com", "reddit.com");
++  const never = async () => {
++    throw Error("request must not be sent");
++  };
++  await assert.rejects(() => firecrawlSearch("q", { apiKey: "k", filter, fetchImpl: never }), /mutually exclusive/);
++  await assert.rejects(() => braveSearch("q", { apiKey: "k", filter, fetchImpl: never }), /mutually exclusive/);
++});
+-- 
+2.56.1
+
