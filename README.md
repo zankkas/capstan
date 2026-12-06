@@ -1,12 +1,12 @@
 # capstan
 
-*Run coding agents in the background with isolated secrets, a human gate, and a one-command kill switch.*
-
 [![Install CLI](https://img.shields.io/badge/CLI-uv%20%7C%20pipx-2b5b84?style=flat-square&logo=python&logoColor=white)](https://github.com/zankkas/capstan#fast-path-hand-it-to-your-agent)
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-Claude%20%7C%20Cursor%20%7C%20Codex-black?style=flat-square&logo=anthropic)](https://github.com/zankkas/capstan#fast-path-hand-it-to-your-agent)
 [![Secrets](https://img.shields.io/badge/Secrets-Bitwarden%20%7C%20SOPS-175DDC?style=flat-square&logo=bitwarden&logoColor=white)](https://github.com/zankkas/capstan#pluggable-secrets-covert-injection)
 [![Tests](https://github.com/zankkas/capstan/actions/workflows/ci.yml/badge.svg)](https://github.com/zankkas/capstan/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+
+*Run coding agents in the background with isolated secrets, a human gate, and a one-command kill switch.*
 
 Capstan is the runtime partner to [plim](https://github.com/zankkas/plim). Plim
 gives an agent workspace rules; capstan gives it a supervised background loop on
