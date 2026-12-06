@@ -1,7 +1,7 @@
 # Roadmap — the execution ledger
 
-Architecture lives in `README.md` and `engine/SERIES.md`. **This file owns
-order and progress.** One row is `next` at a time.
+Overview lives in `README.md`; detailed CLI/architecture reference lives in
+`docs/reference.md` and `engine/SERIES.md`. **This file owns order and progress.** One row is `next` at a time.
 
 **The rule:** a slice is done when its "Verified by" column is observed in a
 run, not merely when code exists.
@@ -30,5 +30,5 @@ run, not merely when code exists.
 ## Where a session starts
 
 1. Read `ROADMAP.md` (this file) and the first non-`done` row.
-2. Read `README.md` and `CONTRIBUTING.md`.
+2. Read `README.md`, `docs/reference.md`, and `CONTRIBUTING.md`.
 3. Work. Flip the row when the "Verified by" criterion is observed, with evidence.

@@ -22,5 +22,5 @@ install):
 
 ## If the human is exploring or contributing
 
-- Read `README.md` for architecture, commands, and safety boundaries.
+- Read `README.md` for the overview and `docs/reference.md` for full CLI/architecture details.
 - Read `CONTRIBUTING.md` before modifying capstan itself.
