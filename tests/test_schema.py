@@ -154,5 +154,30 @@ class Loop(unittest.TestCase):
             self.assertEqual(schema.resolve_workspace(spec, cfg), Path(directory).resolve())
 
 
+class SecretsProviders(unittest.TestCase):
+    def test_bitwarden_provider_parses_with_optional_project_and_server(self):
+        spec = schema.parse({
+            "secrets": {
+                "provider": "bitwarden",
+                "token_file": "~/.capstan/bws.token",
+                "project_id": "proj-1",
+                "server_url": "https://vault.example.com",
+            }
+        })
+        self.assertEqual(spec.provider_name, "bitwarden")
+        self.assertEqual(spec.bws_project_id, "proj-1")
+        self.assertEqual(spec.bws_server_url, "https://vault.example.com")
+
+    def test_unknown_provider_or_tier_conflict_is_rejected(self):
+        with self.assertRaisesRegex(schema.SchemaError, "provider must be one of"):
+            schema.parse({"secrets": {"provider": "1password"}})
+        with self.assertRaisesRegex(schema.SchemaError, "conflicts with tier"):
+            schema.parse({"secrets": {"provider": "bitwarden", "tier": 0}})
+
+    def test_legacy_tier_zero_maps_to_env_file_provider(self):
+        spec = schema.parse({"secrets": {"tier": 0}})
+        self.assertEqual(spec.provider_name, "env-file")
+
+
 if __name__ == "__main__":
     unittest.main()

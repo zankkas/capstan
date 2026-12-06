@@ -40,3 +40,10 @@ recipes = false                 # set true to register the optional SOP recipes 
 engine = "http://127.0.0.1:4780"
 session = "capstan"
 model = "openrouter/z-ai/glm-5.3-flash"  # or "faux/echo" for offline smoke runs
+
+# Secrets provider (defaults to local sops + age encryption).
+# To pull secrets from Bitwarden Secrets Manager instead:
+# [secrets]
+# provider = "bitwarden"
+# token_file = "~/.capstan/bws.token"
+# project_id = "<bitwarden-project-uuid>"

@@ -202,13 +202,17 @@ def _context(args: argparse.Namespace, spec) -> supervisor.Context:
     return supervisor.Context(
         workspace=schema.resolve_workspace(spec, args.config),
         path=supervisor.path_for([sys.executable, which("gh"), which("node"),
-                                  which("npm"), which("sops"), which("age")],
+                                  which("npm"), which("sops"), which("age"), which("bws")],
                                  supervisor.platform_name()),
         config=config,
         engine_dir=engine.checkout(args.directory or engine.DEFAULT_DIR),
         python=sys.executable,
         entry=str(Path(entry).resolve()),
-        key_file=str(Path(spec.key_file).expanduser()),
+        key_file=(
+            str(Path(spec.key_file).expanduser())
+            if spec.provider_name == "sops-age"
+            else ""
+        ),
         state=Path(args.state_dir or supervisor.DEFAULT_STATE).expanduser().resolve(),
         port=supervisor.port_of(spec.loop.engine),
         provider=provider,

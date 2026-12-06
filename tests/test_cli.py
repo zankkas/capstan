@@ -438,6 +438,27 @@ class SecretsInit(unittest.TestCase):
             self.assertIn("dry run, nothing written", out.getvalue())
             self.assertFalse((Path(directory) / "secrets.env").exists())
 
+    def test_bitwarden_init_commit_stores_0600_token_and_set_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tok = Path(directory) / "bws.token"
+            spec = schema.Schema(secrets_provider="bitwarden", bws_token_file=str(tok))
+            with mock.patch.object(cli.schema, "load", return_value=spec), \
+                 mock.patch.object(secrets_command, "which", return_value="/usr/local/bin/bws"), \
+                 mock.patch.object(secrets_command.secrets, "which", return_value="/usr/local/bin/bws"), \
+                 mock.patch("sys.stdin", io.StringIO("0.tok.val\n")), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                code = cli.main(["secrets", "--workspace", directory, "--init", "--commit"])
+            self.assertEqual(code, cli.OK)
+            self.assertEqual(oct(tok.stat().st_mode & 0o777), "0o600")
+            self.assertEqual(tok.read_text().strip(), "0.tok.val")
+            self.assertNotIn("0.tok.val", out.getvalue())
+
+            with mock.patch.object(cli.schema, "load", return_value=spec), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                set_code = cli.main(["secrets", "--workspace", directory, "--set", "API_KEY", "--commit"])
+            self.assertEqual(set_code, cli.USAGE)
+            self.assertIn("Bitwarden Secrets Manager", err.getvalue())
+
 
 # --- the loop command -------------------------------------------------------
 

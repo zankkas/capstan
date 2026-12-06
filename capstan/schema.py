@@ -33,7 +33,7 @@ STATE_DESCRIPTIONS = {
 }
 
 TRACKER_KEYS = ("owner", "number", "repo", "field", "label", "states")
-SECRETS_KEYS = ("tier", "file", "key")
+SECRETS_KEYS = ("provider", "tier", "file", "key", "token_file", "project_id", "server_url")
 LOOP_KEYS = ("workspace", "repos", "schedule", "budget", "judge", "job",
              "engine", "session", "model", "judge_url", "judge_model", "state",
              "recipes")
@@ -41,9 +41,12 @@ KNOWN_TABLES = ("tracker", "secrets", "loop")
 
 DEFAULT_LOOP_STATE = "~/.capstan/loop"
 DEFAULT_SECRETS_TIER = 1
+DEFAULT_SECRETS_PROVIDER = "sops-age"
 DEFAULT_SECRETS_FILE = "secrets.enc.yaml"
 DEFAULT_KEY_FILE = "~/.capstan/age.key"
+DEFAULT_BWS_TOKEN_FILE = "~/.capstan/bws.token"
 
+SECRETS_PROVIDERS = ("sops-age", "env-file", "bitwarden")
 JUDGES = ("rules", "model", "external")
 PROVIDERS = ("openrouter", "opencode-go", "faux")
 
@@ -86,7 +89,18 @@ class Schema:
     secrets_tier: int = DEFAULT_SECRETS_TIER
     secrets_file: str = DEFAULT_SECRETS_FILE
     key_file: str = DEFAULT_KEY_FILE
+    secrets_provider: str | None = None
+    bws_token_file: str = DEFAULT_BWS_TOKEN_FILE
+    bws_project_id: str | None = None
+    bws_server_url: str | None = None
     loop: LoopConfig = dc_field(default_factory=LoopConfig)
+
+    @property
+    def provider_name(self) -> str:
+        """Configured secrets provider, preserving backwards compatibility with tier-only configs."""
+        if self.secrets_provider is not None:
+            return self.secrets_provider
+        return "env-file" if self.secrets_tier == 0 else DEFAULT_SECRETS_PROVIDER
 
     def option_names(self) -> list[str]:
         """The option names the board must carry, in role order."""
@@ -171,12 +185,15 @@ def parse(data: dict, source: str = CONFIG_NAME) -> Schema:
     if owner is not None and not isinstance(owner, str):
         raise SchemaError(f"{source}: owner must be a string, got {owner!r}")
     states = _states(tracker.get("states"), source)
-    tier, secrets_file, key_file = _secrets(data.get("secrets"), source)
+    (secrets_provider, tier, secrets_file, key_file,
+     bws_token_file, bws_project_id, bws_server_url) = _secrets(data.get("secrets"), source)
     loop = _loop(data.get("loop"), source)
 
     return Schema(field_name=field_name, label=label, states=states,
                   owner=owner, number=number, repo=repo,
                   secrets_tier=tier, secrets_file=secrets_file, key_file=key_file,
+                  secrets_provider=secrets_provider, bws_token_file=bws_token_file,
+                  bws_project_id=bws_project_id, bws_server_url=bws_server_url,
                   loop=loop)
 
 
@@ -220,9 +237,10 @@ def _states(raw: dict | None, source: str) -> dict[str, str]:
     return states
 
 
-def _secrets(raw: dict | None, source: str) -> tuple[int, str, str]:
+def _secrets(raw: dict | None, source: str) -> tuple[str, int, str, str, str, str | None, str | None]:
     if raw is None:
-        return DEFAULT_SECRETS_TIER, DEFAULT_SECRETS_FILE, DEFAULT_KEY_FILE
+        return (DEFAULT_SECRETS_PROVIDER, DEFAULT_SECRETS_TIER, DEFAULT_SECRETS_FILE,
+                DEFAULT_KEY_FILE, DEFAULT_BWS_TOKEN_FILE, None, None)
     if not isinstance(raw, dict):
         raise SchemaError(f"{source}: [secrets] must be a table")
 
@@ -233,23 +251,46 @@ def _secrets(raw: dict | None, source: str) -> tuple[int, str, str]:
             f"known keys are {', '.join(SECRETS_KEYS)}"
         )
 
+    explicit_tier = "tier" in raw
     tier = raw.get("tier", DEFAULT_SECRETS_TIER)
-    if tier not in (0, 1):
+    if isinstance(tier, bool) or tier not in (0, 1):
         raise SchemaError(
-            f"{source}: tier {tier!r} is not shipped; 0 is an env file at 0600 and "
-            "1 is sops + age (the default). Tier 2 adapters are not in v1."
+            f"{source}: tier {tier!r} is not shipped; 0 is env-file, 1 is sops-age, "
+            "or set provider = \"bitwarden\" for Bitwarden Secrets Manager."
         )
-    secrets_file = raw.get("file", DEFAULT_SECRETS_FILE)
-    if not isinstance(secrets_file, str) or not secrets_file.strip() or any(
-        bad in secrets_file for bad in ("\n", "\r", "\x00")
-    ):
-        raise SchemaError(f"{source}: secrets file must be a safe single-line path, got {secrets_file!r}")
-    key_file = raw.get("key", DEFAULT_KEY_FILE)
-    if not isinstance(key_file, str) or not key_file.strip() or any(
-        bad in key_file for bad in ("\n", "\r", "\x00")
-    ):
-        raise SchemaError(f"{source}: key file must be a safe single-line path, got {key_file!r}")
-    return tier, secrets_file.strip(), key_file.strip()
+
+    provider = raw.get("provider")
+    if provider is not None:
+        if not isinstance(provider, str) or provider not in SECRETS_PROVIDERS:
+            raise SchemaError(
+                f"{source}: provider must be one of {', '.join(SECRETS_PROVIDERS)}, got {provider!r}"
+            )
+        if explicit_tier:
+            expected_tier = 0 if provider == "env-file" else 1
+            if tier != expected_tier:
+                raise SchemaError(
+                    f"{source}: secrets provider {provider!r} conflicts with tier = {tier}"
+                )
+        elif provider == "env-file":
+            tier = 0
+    else:
+        provider = "env-file" if tier == 0 else DEFAULT_SECRETS_PROVIDER
+
+    secrets_file = _text(raw, "file", DEFAULT_SECRETS_FILE, source)
+    key_file = _text(raw, "key", DEFAULT_KEY_FILE, source)
+    token_file = _text(raw, "token_file", DEFAULT_BWS_TOKEN_FILE, source)
+
+    project_id = raw.get("project_id")
+    if project_id is not None:
+        project_id = _text({"project_id": project_id}, "project_id", "", source)
+
+    server_url = raw.get("server_url")
+    if server_url is not None:
+        server_url = _text({"server_url": server_url}, "server_url", "", source)
+        if not server_url.startswith(("http://", "https://")):
+            raise SchemaError(f"{source}: server_url must be a URL, got {server_url!r}")
+
+    return provider, tier, secrets_file, key_file, token_file, project_id, server_url
 
 
 def _loop(raw: dict | None, source: str) -> LoopConfig:

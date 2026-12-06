@@ -51,7 +51,8 @@ def run(args: argparse.Namespace) -> int:
         if args.workspace
         else schema.resolve_workspace(spec, args.config)
     )
-    if spec.secrets_tier == secrets.TIER_SOPS_AGE:
+    provider = spec.provider_name
+    if provider == secrets.PROVIDER_SOPS_AGE:
         target = (workspace / spec.secrets_file).resolve()
         if not target.is_relative_to(workspace.resolve()):
             print(f"secrets: secrets file {spec.secrets_file!r} escapes workspace {workspace}",
@@ -62,7 +63,7 @@ def run(args: argparse.Namespace) -> int:
     if args.scan:
         return _scan(workspace, args)
     if args.install:
-        return _install(args)
+        return _install(spec, args)
 
     findings = layer.adapter.readiness()
     if not args.json:
@@ -113,7 +114,22 @@ def _scan(workspace: Path, args: argparse.Namespace) -> int:
     return OK
 
 
-def _install(args: argparse.Namespace) -> int:
+def _install(spec, args: argparse.Namespace) -> int:
+    if spec.provider_name == secrets.PROVIDER_BITWARDEN:
+        if which("bws"):
+            print("  install: bws is already present")
+            return OK
+        if which("brew"):
+            argv = ["brew", "install", "bitwarden/tap/bws"]
+            if not args.commit:
+                print("  planned: would run `" + " ".join(argv) + "` — dry run, nothing installed; add --commit")
+                return OK
+            print("  install: " + " ".join(argv))
+            code = subprocess.run(argv, check=False).returncode
+            return OK if code == 0 else DRIFT
+        print("  install: install the Bitwarden Secrets Manager CLI (`bws`) from https://github.com/bitwarden/sdk-sm/releases and put it on PATH", file=sys.stderr)
+        return DRIFT
+
     missing = [name for name in ("sops", "age") if not which(name)]
     if not missing:
         print("  install: sops and age are already present")
@@ -137,9 +153,57 @@ def _install(args: argparse.Namespace) -> int:
     return OK if code == 0 else DRIFT
 
 
+def _write_private_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    os.chmod(temporary, 0o600)
+    temporary.replace(path)
+
+
 def _init(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespace,
           findings: list[str]) -> int:
-    tier_one = spec.secrets_tier == secrets.TIER_SOPS_AGE
+    provider = spec.provider_name
+    if provider == secrets.PROVIDER_BITWARDEN:
+        if not which("bws"):
+            print("secrets: bws not installed — run `capstan secrets --install` first", file=sys.stderr)
+            return DRIFT
+        token_file = Path(spec.bws_token_file).expanduser()
+        steps = []
+        if not token_file.exists() or not token_file.read_text(encoding="utf-8").strip():
+            steps.append(f"store Bitwarden access token at {token_file} (0600)")
+        if args.json:
+            print(json.dumps({"plan": steps, "committed": bool(args.commit)}, indent=1))
+        elif not steps:
+            print("  planned: nothing to do")
+        elif args.commit:
+            print(f"  planned: {len(steps)} change(s)")
+        else:
+            print(f"  planned: {len(steps)} change(s) — dry run, nothing written; add --commit to apply")
+            for index, step in enumerate(steps, start=1):
+                print(f"    {index}. {step}")
+            return OK
+        if not args.commit:
+            return OK
+        if steps:
+            if args.json and sys.stdin.isatty():
+                print("secrets: --json needs the token on stdin", file=sys.stderr)
+                return USAGE
+            token = sys.stdin.read().strip() if not sys.stdin.isatty() else getpass.getpass("Bitwarden access token: ")
+            if not token:
+                print("secrets: empty token, nothing stored", file=sys.stderr)
+                return USAGE
+            _write_private_file(token_file, token + "\n")
+            print(f"    stored: Bitwarden access token at {token_file} (0600)")
+        final = layer.adapter.readiness()
+        print("  verified: the secrets layer is ready" if not final else "  verified: still not ready")
+        for finding in final:
+            print(f"    - {finding}")
+        return OK if not final else DRIFT
+
+    tier_one = provider == secrets.PROVIDER_SOPS_AGE
     if tier_one:
         missing = secrets.missing_tools()
         if missing:
@@ -220,6 +284,9 @@ def _init(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespac
 
 def _set(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespace,
          findings: list[str]) -> int:
+    if spec.provider_name == secrets.PROVIDER_BITWARDEN:
+        print("secrets: Bitwarden secrets are managed in Bitwarden Secrets Manager (`bws secret create` or the Bitwarden vault), not written locally", file=sys.stderr)
+        return USAGE
     if findings:
         print("secrets: fix the findings above before setting a value")
         return DRIFT
@@ -239,7 +306,7 @@ def _set(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespace
         print("secrets: empty value, nothing stored", file=sys.stderr)
         return USAGE
 
-    if spec.secrets_tier == secrets.TIER_ENV_FILE:
+    if spec.provider_name == secrets.PROVIDER_ENV_FILE:
         if any(bad in value for bad in ("\n", "\r", "\x00")):
             print("secrets: tier 0 secrets.env cannot store multiline values", file=sys.stderr)
             return USAGE

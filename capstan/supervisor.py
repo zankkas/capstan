@@ -127,11 +127,13 @@ def path_for(binaries, platform: str | None = None) -> str:
 
 def environment(ctx: Context, platform: str) -> dict[str, str]:
     """Named, not inherited. Every key a unit needs and no key it does not."""
-    return {
+    env = {
         "PATH": ctx.path,
-        "SOPS_AGE_KEY_FILE": ctx.key_file,
         "LANG": "en_US.UTF-8",
     }
+    if ctx.key_file:
+        env["SOPS_AGE_KEY_FILE"] = ctx.key_file
+    return env
 
 
 # --- macOS -------------------------------------------------------------------

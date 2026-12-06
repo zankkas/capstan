@@ -1,6 +1,6 @@
 # Capstan
 
-<!-- capstan:gateway — persistent install gateway. Keep this file thin. -->
+<!-- capstan:gateway: persistent install gateway. Keep this file thin. -->
 
 *Install and check an agent loop.*
 
@@ -16,7 +16,7 @@ install):
    the command & error reference). Ask the four questions one at a time in plain
    language; the human edits no files.
 2. Verify each layer by reading the machine back. If a command prints a plan
-   without `--commit`, nothing happened yet — say so.
+   without `--commit`, nothing happened yet; say so.
 3. Never approve a parked run on the human's behalf, never ask for or echo a
    secret value, and never install onto a machine without explicit permission.
 

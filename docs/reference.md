@@ -35,7 +35,7 @@ field carrying the loop's three states (`Todo`, `In Progress`, `Done`) and a
 `run` label on the tracker repository to keep mirror issues separate from roadmap
 issues.
 
-A board that uses different words — `Ready`, `In progress`, `Done` — declares a
+A board that uses different words (`Ready`, `In progress`, `Done`) declares a
 mapping in `capstan.toml` instead of renaming columns:
 
 ```toml
@@ -54,26 +54,41 @@ See [`examples/capstan.toml`](../examples/capstan.toml). Adding missing options
 preserves existing option IDs because `updateProjectV2Field` replaces the option
 list rather than appending.
 
-## Secrets isolation
+## Pluggable secrets isolation
 
-Tier 1 (`sops` + `age`) is the default: ciphertext lives in the workspace while
-the `age` private key stays outside it at `~/.capstan/age.key` (`0600`).
+Secrets sit behind `capstan.secrets.Adapter` (`name`, `readiness()`, `values()`),
+with named factories registered via `register_adapter(name, factory)`:
+
+- **`sops-age` (default, `provider = "sops-age"`):** Ciphertext lives in the
+  workspace (`secrets.enc.yaml`) while the `age` private key stays outside it
+  at `~/.capstan/age.key` (`0600`).
+- **`bitwarden` (`provider = "bitwarden"`):** Reads secrets on demand from
+  Bitwarden Secrets Manager (`bws`) using a scoped machine-account token stored
+  outside the workspace at `~/.capstan/bws.token` (`0600`), with optional
+  `project_id` and self-hosted `server_url`.
+- **`env-file` (`provider = "env-file"` or `tier = 0`):** Plaintext
+  `secrets.env` at `0600` for constrained hosts (flagged honestly on every check).
+
+```toml
+[secrets]
+provider = "bitwarden"          # "sops-age" (default) | "bitwarden" | "env-file"
+token_file = "~/.capstan/bws.token"
+# project_id = "<bitwarden-project-uuid>"
+```
 
 ```sh
-bin/capstan secrets --init --commit
+bin/capstan secrets --init --commit   # creates age identity or stores 0600 bws token
 printf '%s' "$VALUE" | bin/capstan secrets --set OPENROUTER_API_KEY --commit
 bin/capstan secrets                   # prints secret names + sha256:<12 hex> only
 bin/capstan secrets --scan            # fails on secret-shaped strings in tracked files
-bin/capstan secrets --install         # previews sops/age install (requires --commit on macOS brew)
+bin/capstan secrets --install         # previews sops/age or bws install
 ```
 
 **Child-process isolation:** `Secrets.exec(argv, {"ENV_NAME": "secret_name"})`
-constructs the child's environment from an explicit `PATH` plus only the named
-secret keys. The engine never inherits the parent shell environment, preventing
-arbitrary shell commands from reading unrelated credentials.
-
-Tier 0 (`[secrets] tier = 0`) uses an explicit `0600` plaintext env file and
-announces itself as Tier 0 whenever checked.
+constructs the child's environment from an explicit `PATH`, `HOME`, `LANG`, and
+only the named secret keys. The engine never inherits the parent shell
+environment or vault access tokens (`BWS_ACCESS_TOKEN`), preventing arbitrary
+shell commands from reading unrelated credentials.
 
 ## Pinned engine & six-patch series
 
@@ -109,11 +124,11 @@ bin/capstan loop --sync --commit    # sync board state & pending gate decisions
   allowlisted `[loop] repos`. Candidates are deduplicated by stable keys
   (issue `updatedAt`, PR head SHA so comments do not re-trigger, CI run ID).
 - **Judge:** Configured via `[loop] judge`:
-  - `rules` (default, free) — deterministic filter checking allowlist, issue
+  - `rules` (default, free): deterministic filter checking allowlist, issue
     citation, touched paths / rollback notes, and budget. Never wakes mirror issues.
-  - `model` — single bounded rubric call using `OPENROUTER_API_KEY`, checked
+  - `model`: single bounded rubric call using `OPENROUTER_API_KEY`, checked
     against `[loop] budget` before dispatch.
-  - `external` — HTTP POST to `judge_url` for a custom judgment service.
+  - `external`: HTTP POST to `judge_url` for a custom judgment service.
   Judgment errors fail closed (escalate, do not wake) and verdicts are cached by key.
 - **Wake:** Writes the run key to the ledger before waking the engine so crashes
   never double-fire. Parked gate runs do not count against concurrency limits,
@@ -189,7 +204,7 @@ bin/capstan stop                          # emergency kill switch (no --commit)
 ## Verification
 
 ```sh
-python3 -m unittest discover -s tests      # 228 offline unit tests
+python3 -m unittest discover -s tests      # 237 offline unit tests
 bin/capstan engine --suite                 # 78 TypeScript engine tests (faux provider)
 bin/capstan secrets --scan                 # secret-shape scan across tracked files
 ```

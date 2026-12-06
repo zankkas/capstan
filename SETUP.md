@@ -1,16 +1,16 @@
-# SETUP — for the agent, not the human
+# SETUP (for the agent, not the human)
 
 You have been handed this repository. Someone wants an agent loop that runs on
 their own repositories, parks anything irreversible for their approval, and can be
 stopped with one command.
 
 **If you are the human reading this:** give your agent the repository and one
-sentence — *"clone this and follow SETUP.md"*. If your agent loads skills from a
+sentence: *"clone this and follow SETUP.md"*. If your agent loads skills from a
 folder, add `skills/capstan/` to it and say *"capstan, set me up"*. They should not have to read this repository to get it.
 You read it; they answer four questions and watch.
 
 The installer is `bin/capstan`. The skill that drives it is
-`skills/capstan/SKILL.md` — read that next, and follow it rather than this file.
+`skills/capstan/SKILL.md`; read that next, and follow it rather than this file.
 This file is the map: what each layer is, what a pass looks like, and what the
 messages mean when they are not a pass.
 
@@ -36,7 +36,7 @@ enable-linger` if nothing is logged in.
 ## Ask before you touch anything
 
 Four answers, no more. Ask them in plain language, one at a time, and write them
-into `capstan.toml` yourself — the human edits no files.
+into `capstan.toml` yourself so the human edits no files.
 
 1. **Which directory should hold the workspace?** The engine's session runs
    there, the secrets file lives there, and `capstan.toml` lives there. It is not
@@ -73,7 +73,7 @@ bin/capstan <layer> --config "$CFG" ...      # run from the clone
 `capstan.toml` lives **in the workspace**, not in this clone, because a unit has
 no working directory: the engine and the tick are both told the absolute path.
 Writing it into the clone and running from there is the single most common way to
-get a silent default — the schema loads, the secrets layer is empty, and nothing
+get a silent default: the schema loads, the secrets layer is empty, and nothing
 says so.
 
 Nothing is written without `--commit`: the verb plans, `--commit` writes, and
@@ -96,7 +96,7 @@ takes no `--commit` flag (only optional `--config`, `--port`, or `--directory`).
 **1. Preflight.** Platform, supervisor, python 3.11+, git, `gh` authentication
 and scopes, disk. It fails closed with the fix in the message. Two scope facts:
 `repo` is required, `read:project` is enough to read a board, and creating a
-board's schema needs `project` — `gh auth refresh -s project`.
+board's schema needs `project` (`gh auth refresh -s project`).
 
 **2. Workspace.** Capstan has no command for this layer, because it installs
 someone else's workspace rather than owning one. If the workspace is a Plim
@@ -104,7 +104,7 @@ checkout, follow its `SETUP.md`: clone it, run its onboarding skill, then
 `python3 scripts/doctor.py` until it prints `no drift found`. If it is a plain
 directory, point `[loop] workspace` at it and move on; capstan depends only on the
 directory existing and being where the agent should work. A workspace that is a
-git repository gives the run its history — the gather phase reads it, and in a
+git repository gives the run its history (the gather phase reads it, and in a
 plain directory it reports "not a git repository" and carries on.
 
 **3. Tracker.** The plan creates the `Status` single-select and the `run` label
@@ -117,7 +117,7 @@ bin/capstan tracker --config "$CFG" --create --commit   # write, re-read, verify
 ```
 
 A board that already holds items refuses to be written until you repeat its title
-with `--confirm "<title>"` — project numbers are per-owner, and a wrong number
+with `--confirm "<title>"` (project numbers are per-owner, and a wrong number
 writes into somebody's live board. A board that says `Ready` where capstan says
 `Todo` is mapped, not renamed:
 
@@ -133,14 +133,11 @@ in_progress = "In progress"
 done = "Done"
 ```
 
-**4. Secrets.** Tier 1 (SOPS + age) is the default and what the units assume.
-Pass `--workspace "$WS"`: the command writes the secrets file **where it runs**,
-and the loop reads it from the workspace. The header prints the absolute path it
-used — check it.
+**4. Secrets.** `sops + age` is the default (`provider = "sops-age"`), or set `provider = "bitwarden"` to pull secrets from Bitwarden Secrets Manager (`bws`). Pass `--workspace "$WS"`: the command writes the secrets file **where it runs**, and the loop reads it from the workspace. Check the absolute path printed in the header.
 
 ```sh
-bin/capstan secrets --config "$CFG" --workspace "$WS" --install          # brew runs; apt and pacman are printed
-bin/capstan secrets --config "$CFG" --workspace "$WS" --init --commit    # 0600 age identity, .sops.yaml, empty secrets.enc.yaml
+bin/capstan secrets --config "$CFG" --workspace "$WS" --install          # brew runs; apt/pacman or bws hints are printed
+bin/capstan secrets --config "$CFG" --workspace "$WS" --init --commit    # creates 0600 age key + .sops.yaml, or 0600 bws token
 printf '%s' "$VALUE" | bin/capstan secrets --config "$CFG" --workspace "$WS" --set DPI_TOKEN --commit
 printf '%s' "$VALUE" | bin/capstan secrets --config "$CFG" --workspace "$WS" --set OPENROUTER_API_KEY --commit
 bin/capstan secrets --config "$CFG" --workspace "$WS"                    # every name, and sha256 of each value
@@ -151,11 +148,13 @@ bin/capstan secrets --config "$CFG" --workspace "$WS" --scan             # high-
 start with a token shorter than 32 characters, so make it a long random string
 rather than a word. `OPENROUTER_API_KEY` is the provider key
 (`OPENCODE_API_KEY` for `opencode-go`); note that `judge = "model"` always reads
-`OPENROUTER_API_KEY`. A read prints `sha256:<12 hex>` — proof the value is readable,
-with no way back to it. The identity lives outside the workspace at `~/.capstan/age.key`
-(or `[secrets] key`); the ciphertext is `secrets.enc.yaml` and can be committed.
-Tier 0 is `[secrets] tier = 0`, a plaintext `secrets.env` at 0600, for a host where
-sops and age are not an option.
+`OPENROUTER_API_KEY`. A read prints `sha256:<12 hex>` as proof the value is readable,
+with no way back to it. For `sops-age`, the identity lives outside the workspace
+at `~/.capstan/age.key` (`[secrets] key`) and `secrets.enc.yaml` can be committed;
+for `bitwarden`, store your machine-account token at `~/.capstan/bws.token`
+(`0600`) and manage secret values inside Bitwarden. Tier 0 (`tier = 0` or
+`provider = "env-file"`) uses a plaintext `secrets.env` at `0600` when neither
+`sops` nor `bws` is an option.
 
 **5. Engine.** Pi Durable at a pinned commit, plus capstan's six-patch series.
 Needs `node` and `npm`, and takes minutes.
@@ -170,13 +169,13 @@ bin/capstan engine                       # is this checkout the one capstan reco
 take `--directory`, and the supervisor's units are only as good as the checkout it
 was told about: run `supervisor --install` without `--directory` after installing
 the engine somewhere else and the units will happily run the *default* checkout,
-if one exists. The install prints the engine directory it is about to use — read
+if one exists. The install prints the engine directory it is about to use; read
 that line.
 
 The check is a trust boundary: a checkout whose tree does not match the pinned
 one is reported, not run. Two things that look like mistakes and are not: an
 existing checkout is never overwritten, and `--directory` must not point at
-`<clone>/engine` — that path is this repository's patch series, not a checkout.
+`<clone>/engine` (that path is this repository's patch series, not a checkout).
 The default is `~/.capstan/engine`, and a relative `--directory` is resolved to an
 absolute path before anything runs.
 
@@ -198,7 +197,7 @@ model = "faux/echo"             # or openrouter/<model-id>; the supervisor needs
 
 ```sh
 bin/capstan loop --config "$CFG"                    # is it wired? reads only
-bin/capstan loop --config "$CFG" --tick             # what is new — writes nothing
+bin/capstan loop --config "$CFG" --tick             # what is new (writes nothing)
 bin/capstan loop --config "$CFG" --tick --commit    # judge, wake, mirror
 bin/capstan loop --config "$CFG" --sync --commit    # catch the board up with the runs
 ```
@@ -215,7 +214,7 @@ tick.
 
 **The gate.** A wake is one thing; finishing it is another. When the run reaches
 work that cannot be undone, the engine holds it and the mirror says **Needs you**.
-The decision is made on that issue — comment `/approve` or `/decline` — or from
+The decision is made on that issue (comment `/approve` or `/decline`) or from
 the terminal:
 
 ```sh
@@ -244,8 +243,8 @@ and reads the port again afterwards. An engine that answered once and then died 
 a failure with its own error attached, not a footnote. Then it fires on its own:
 immediately on macOS (`RunAtLoad`), about two minutes later on Linux
 (`OnActiveSec`), and once per `[loop] schedule` after that. Read where that host
-already looks — `<state-dir>/logs/tick.log` on macOS, `journalctl --user -u
-capstan-tick.service` on Linux — rather than assuming it ran.
+already looks (`<state-dir>/logs/tick.log` on macOS, `journalctl --user -u
+capstan-tick.service` on Linux) rather than assuming it ran.
 
 **8. Kill switch.**
 
@@ -277,7 +276,7 @@ because a kill switch a reboot undoes is not one.
 | `Unknown model openrouter/…` | the engine validates against its catalogue (`GET /v1/device/models`); use one of those ids, or `faux/echo` |
 | `DPI_TOKEN is missing or shorter than 32 characters` | the token is a word, not a key; `secrets --set` again |
 | `the engine did not answer on port N` | read the line after it; it is the engine's last error |
-| `port 4780 is still listening` | something else holds it — and a port that accepts a connection is not an engine; pick another port |
+| `port 4780 is still listening` | something else holds it (and a port that accepts a connection is not an engine; pick another port) |
 | `engine unit` crash loop | the unit points at a directory that is not the pinned checkout |
 | `FileNotFoundError: gh` in the tick log | the unit's `PATH` lacks `gh`; re-run the install from a shell where `gh` resolves |
 | `ignored a /approve … from '<login>'` | the decision has to come from the board's owner; nothing was sent |
@@ -301,7 +300,7 @@ because a kill switch a reboot undoes is not one.
    nothing running.
 
 Steps 4 and 5 are the part this file cannot do for you: the gate is real, and its
-decision is the human's. Do not approve on their behalf — not to test, not to
+decision is the human's. Never approve on their behalf, not to test and not to
 prove the loop works.
 
 ## Hard bounds

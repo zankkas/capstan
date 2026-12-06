@@ -10,14 +10,14 @@ description: >
 
 **Why:** the human wants a loop that runs on their own repositories, asks before
 anything irreversible, and can be stopped. They should answer four questions and
-watch. Every layer in this skill is verified by reading the machine back — a plan
+watch. Every layer in this skill is verified by reading the machine back. A plan
 printed is not a pass, and this skill never reports one.
 
 ## The grammar, before anything else
 
 `bin/capstan <command> --verb` plans. `--commit` writes. There is no other way to
 write, and `capstan stop` deliberately has no flag. If a command printed a plan
-and exited 0, **nothing happened yet** — say so, and do not tell the human a layer
+and exited 0, **nothing happened yet**: say so, and do not tell the human a layer
 is done.
 
 ## Steps
@@ -25,7 +25,7 @@ is done.
 1. **Look before you install.** `bin/capstan supervisor`, `bin/capstan engine`,
    `ls ~/.capstan`. An existing install is re-entered, not overwritten: report what
    exists, and ask before installing a second copy. Never reuse an old
-   `~/.capstan` on a fresh machine — sharing old state proves nothing.
+   `~/.capstan` on a fresh machine, since sharing old state proves nothing.
 2. **Preflight.** `bin/capstan preflight`. Show its output verbatim. If a group
    reports findings, fix what the message names (usually `gh auth refresh`) and
    re-run. Do not continue on a finding you decided was harmless.
@@ -38,7 +38,7 @@ is done.
      `gh project create`).
    - **Provider and model:** `openrouter`, `opencode-go`, or `faux/echo` for an
      offline smoke pass.
-   Write `capstan.toml` yourself at the **workspace root** — not in this clone.
+   Write `capstan.toml` yourself at the **workspace root**, not in this clone.
    Every command then takes `--config <workspace>/capstan.toml`. Never ask for a
    credential value in chat, and never echo one.
 4. **Workspace.** If it is a Plim checkout, follow its `SETUP.md` and run its
@@ -50,15 +50,7 @@ is done.
    the schema`. A populated board needs `--confirm "<title>"`; if the board's
    words differ from capstan's, add `[tracker.states]` to `capstan.toml` rather
    than renaming anything.
-6. **Secrets.** Run this layer with `--config <workspace>/capstan.toml` or pass
-   `--workspace <workspace>`: the header prints the absolute path it used — check
-   it. `secrets --install --commit` (or follow the printed root command), then
-   `secrets --init --commit`. Install what the loop needs by name: `DPI_TOKEN`,
-   and the provider key. Ask the human to pipe the value in themselves —
-   `printf '%s' "$VALUE" | bin/capstan secrets --config "$CFG" --set NAME --commit`
-   — and confirm with `secrets`: each value reads back as `sha256:…`. `DPI_TOKEN`
-   must be at least 32 characters. Run `secrets --scan` before finishing. On a
-   host without sops, say what tier 0 costs and let the human choose.
+6. **Secrets.** Ask whether the human wants local `sops-age` (default) or `bitwarden` (`bws`) and record `[secrets]` in `capstan.toml`. Run this layer with `--config <workspace>/capstan.toml` or pass `--workspace <workspace>`: check the absolute path printed in the header. Run `secrets --install --commit` (or follow the printed command), then `secrets --init --commit`. For `sops-age`, ask the human to pipe `DPI_TOKEN` and the provider key in (`printf '%s' "$VALUE" | bin/capstan secrets --config "$CFG" --set NAME --commit`); for `bitwarden`, confirm keys exist in their Bitwarden vault. Verify `secrets` prints `sha256:…` per secret, `DPI_TOKEN` is at least 32 characters, and `secrets --scan` passes. On a host without `sops` or `bws`, explain what `tier = 0` (`env-file`) trades off before using it.
 7. **Engine.** `engine --install --commit`, then `engine --suite`. If you install it
    anywhere but `~/.capstan/engine`, pass the same `--directory` to
    `supervisor --install`: it defaults to the standard checkout, and a valid
@@ -82,7 +74,7 @@ is done.
 10. **Supervisor.** `supervisor --install --commit`. It needs `[loop] model`, and
     it refuses to install around a missing engine. A pass is a created session,
     `verified: the engine answers and the schedule is loaded`, and one fire on its
-    own — read the tick log rather than assuming. If the install names the
+    own; read the tick log rather than assuming. If the install names the
     engine's last error, it failed: fix that, do not re-run and hope. On macOS,
     tell the human that a Mac which reboots without a GUI login runs no agent.
 11. **Kill switch.** `bin/capstan stop --config "$CFG"`, and read its verdict. If

@@ -14,6 +14,7 @@ at all.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -21,11 +22,12 @@ import subprocess
 import sys
 from dataclasses import dataclass, field as dc_field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 from .host import which
 
 DEFAULT_KEY_FILE = "~/.capstan/age.key"
+DEFAULT_BWS_TOKEN_FILE = "~/.capstan/bws.token"
 DEFAULT_SOPS_FILE = "secrets.enc.yaml"
 SOPS_CONFIG = ".sops.yaml"
 
@@ -40,6 +42,9 @@ def child_path(platform: str | None = None) -> str:
     return MACOS_PATH if (platform or sys.platform) == "darwin" else LINUX_PATH
 
 TIER_ENV_FILE, TIER_SOPS_AGE = 0, 1
+PROVIDER_ENV_FILE = "env-file"
+PROVIDER_SOPS_AGE = "sops-age"
+PROVIDER_BITWARDEN = "bitwarden"
 
 TOOLS = ("sops", "age", "age-keygen")
 
@@ -184,12 +189,124 @@ def _unquote(value: str) -> str:
     return value
 
 
+@dataclass(frozen=True)
+class Bitwarden:
+    """Bitwarden Secrets Manager (`bws`): secrets stay in the vault, token at 0600 outside the repo."""
+
+    token_file: Path
+    project_id: str | None = None
+    server_url: str | None = None
+    name: str = "bitwarden"
+
+    @property
+    def file(self) -> Path:
+        return self.token_file
+
+    def _read_token(self) -> str:
+        if not self.token_file.exists():
+            raise SecretsError(
+                f"no Bitwarden access token at {self.token_file}; run `capstan secrets --init --commit`"
+            )
+        mode = oct(self.token_file.stat().st_mode & 0o777)
+        if mode != "0o600":
+            raise SecretsError(
+                f"Bitwarden token {self.token_file} is {mode}, not 0600; run `chmod 600` on it"
+            )
+        token = self.token_file.read_text(encoding="utf-8").strip()
+        if not token:
+            raise SecretsError(f"Bitwarden token file {self.token_file} is empty")
+        return token
+
+    def readiness(self) -> list[str]:
+        findings = []
+        if not which("bws"):
+            findings.append("bws is missing; run `capstan secrets --install` for Bitwarden CLI setup")
+        if not self.token_file.exists():
+            findings.append(
+                f"no Bitwarden token at {self.token_file}; run `capstan secrets --init --commit`"
+            )
+        else:
+            mode = oct(self.token_file.stat().st_mode & 0o777)
+            if mode != "0o600":
+                findings.append(
+                    f"Bitwarden token {self.token_file} is {mode}, not 0600; run `chmod 600` on it"
+                )
+            elif not self.token_file.read_text(encoding="utf-8").strip():
+                findings.append(f"Bitwarden token file {self.token_file} is empty")
+        return findings
+
+    def values(self) -> dict[str, str]:
+        bws_bin = which("bws")
+        if not bws_bin:
+            raise SecretsError("bws is not installed; run `capstan secrets --install`")
+        token = self._read_token()
+        argv = [bws_bin, "secret", "list", "--output", "json", "--color", "no"]
+        if self.server_url:
+            argv += ["--server-url", self.server_url]
+        if self.project_id:
+            argv.append(self.project_id)
+        environment = {
+            "PATH": os.environ.get("PATH", child_path()),
+            "HOME": str(Path.home()),
+            "BWS_ACCESS_TOKEN": token,
+        }
+        completed = subprocess.run(argv, capture_output=True, text=True, env=environment, check=False)
+        if completed.returncode != 0:
+            detail = _first_line(completed.stderr).replace(token, "[redacted]")
+            raise SecretsError(f"bws could not list secrets: {detail}")
+        try:
+            payload = json.loads(completed.stdout or "[]")
+        except json.JSONDecodeError as exc:
+            raise SecretsError(f"bws returned invalid JSON: {exc.msg}") from None
+        if not isinstance(payload, list):
+            raise SecretsError("bws returned unexpected secret list format")
+        found: dict[str, str] = {}
+        for item in payload:
+            if isinstance(item, dict) and "key" in item and "value" in item:
+                found[str(item["key"])] = str(item["value"])
+        return found
+
+
+AdapterFactory = Callable[[Any, Path], Adapter]
+ADAPTER_FACTORIES: dict[str, AdapterFactory] = {}
+
+
+def register_adapter(name: str, factory: AdapterFactory) -> None:
+    """Register a pluggable secrets adapter factory by provider name."""
+    ADAPTER_FACTORIES[name] = factory
+
+
+def _build_env_file(_spec, workspace: Path) -> Adapter:
+    return EnvFile(file=workspace / "secrets.env")
+
+
+def _build_sops_age(spec, workspace: Path) -> Adapter:
+    return SopsAge(file=workspace / spec.secrets_file,
+                   key_file=Path(spec.key_file).expanduser())
+
+
+def _build_bitwarden(spec, _workspace: Path) -> Adapter:
+    return Bitwarden(
+        token_file=Path(spec.bws_token_file).expanduser(),
+        project_id=getattr(spec, "bws_project_id", None),
+        server_url=getattr(spec, "bws_server_url", None),
+    )
+
+
+register_adapter(PROVIDER_ENV_FILE, _build_env_file)
+register_adapter(PROVIDER_SOPS_AGE, _build_sops_age)
+register_adapter(PROVIDER_BITWARDEN, _build_bitwarden)
+
+
 def build(spec, workspace: Path) -> Secrets:
     """Pick the adapter the configuration asked for."""
-    if spec.secrets_tier == TIER_ENV_FILE:
-        return Secrets(EnvFile(file=workspace / "secrets.env"))
-    return Secrets(SopsAge(file=workspace / spec.secrets_file,
-                           key_file=Path(spec.key_file).expanduser()))
+    provider = getattr(spec, "provider_name", None)
+    if provider is None:
+        provider = PROVIDER_ENV_FILE if getattr(spec, "secrets_tier", TIER_SOPS_AGE) == TIER_ENV_FILE else PROVIDER_SOPS_AGE
+    factory = ADAPTER_FACTORIES.get(provider)
+    if factory is None:
+        raise SecretsError(f"unknown secrets provider {provider!r}")
+    return Secrets(factory(spec, workspace))
 
 
 # --- the sops/age mechanics -------------------------------------------------
