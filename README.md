@@ -28,9 +28,23 @@ Paste this link into your agent:
 
 It clones the repo, loads [`skills/capstan/SKILL.md`](skills/capstan/SKILL.md),
 asks four plain-language questions (workspace folder, repos to watch, GitHub
-Project board, and model), and walks you through every check. You can also
-clone the repo and say **"capstan, set me up"**; the gateway
-([`AGENTS.md`](AGENTS.md)) loads the skill automatically.
+Project board, and model), and walks you through every check. You can also:
+
+- **Install the skill** into your coding agent directly:
+
+  ```sh
+  npx skills add zankkas/capstan
+  ```
+
+- **Install the CLI onto your `PATH`:**
+
+  ```sh
+  uv tool install git+https://github.com/zankkas/capstan.git
+  # or: pipx install git+https://github.com/zankkas/capstan.git
+  ```
+
+- **Or clone and start in-folder:** say **"capstan, set me up"**; the gateway
+  ([`AGENTS.md`](AGENTS.md)) loads the skill automatically.
 
 Nothing is written to your machine or GitHub board unless `--commit` is passed,
 so the agent previews every plan first. Setup is only complete when one test job
@@ -82,7 +96,8 @@ never enter the agent process.
 | [`engine/series/`](engine/SERIES.md) | Six clean patches applied over pinned `Pi Durable` (verified tree hash, read-only guard, escalation gates, recipes) |
 | [`examples/capstan.toml`](examples/capstan.toml) | Annotated sample config covering board mapping, loop settings, and secrets providers |
 | [`docs/reference.md`](docs/reference.md) | Full CLI flags, pluggable secrets architecture, loop mechanics, and scheduler details |
-| `tests/` | `237` offline control-plane unit tests (no network or live credentials required) |
+| [`pyproject.toml`](pyproject.toml) | Wheel packaging (`uv tool install` / `pipx install`) including bundled `engine/series/` |
+| `tests/` | `239` offline control-plane unit tests (no network or live credentials required) |
 
 ## Why believe it
 
@@ -91,7 +106,7 @@ never enter the agent process.
 - **Covert secret isolation.** Credentials live in `sops + age` or Bitwarden
   Secrets Manager, reads print `sha256` digests instead of values, and child
   processes never inherit ambient env or vault tokens.
-- **Tested end-to-end.** `237` Python unit tests cover CLI, schema, SOPS/age and
+- **Tested end-to-end.** `239` Python unit tests cover CLI, schema, SOPS/age and
   Bitwarden secrets, board sync, and supervisors; `bin/capstan engine --suite`
   runs `78` engine tests offline; and a live `sop1-proof-of-fix` run
   (`openrouter/z-ai/glm-5.3-flash`) reproduced a failure, verified the fix green,
@@ -103,7 +118,7 @@ session is logged in. If a Mac reboots unattended, use a Linux host with
 
 ## Help test v1 on a fresh machine
 
-Everything passes on my own macOS and Linux setups (`237` offline tests and
+Everything passes on my own macOS and Linux setups (`239` offline tests and
 `78` engine tests). The one remaining milestone before v1 is complete is an
 **external cold start**: someone who did not build capstan running it on their
 own machine ([`ROADMAP.md`](ROADMAP.md)).

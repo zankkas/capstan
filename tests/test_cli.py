@@ -443,8 +443,7 @@ class SecretsInit(unittest.TestCase):
             tok = Path(directory) / "bws.token"
             spec = schema.Schema(secrets_provider="bitwarden", bws_token_file=str(tok))
             with mock.patch.object(cli.schema, "load", return_value=spec), \
-                 mock.patch.object(secrets_command, "which", return_value="/usr/local/bin/bws"), \
-                 mock.patch.object(secrets_command.secrets, "which", return_value="/usr/local/bin/bws"), \
+                 mock.patch.object(secrets_command.secrets, "find_bws", return_value="/usr/local/bin/bws"), \
                  mock.patch("sys.stdin", io.StringIO("0.tok.val\n")), \
                  redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
                 code = cli.main(["secrets", "--workspace", directory, "--init", "--commit"])

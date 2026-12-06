@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "capstan"
+version = "0.1.0"
+description = "Run coding agents in the background with isolated secrets, a human approval gate, and a one-command kill switch."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/zankkas/capstan"
+Repository = "https://github.com/zankkas/capstan"
+
+[project.scripts]
+capstan = "capstan.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["capstan"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"engine/series" = "capstan/_series"

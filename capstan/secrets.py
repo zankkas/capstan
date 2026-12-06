@@ -47,6 +47,30 @@ PROVIDER_SOPS_AGE = "sops-age"
 PROVIDER_BITWARDEN = "bitwarden"
 
 TOOLS = ("sops", "age", "age-keygen")
+NETWORK_PASSTHROUGH_ENV = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+)
+
+
+def _bws_candidates() -> tuple[Path, ...]:
+    return (
+        Path.home() / ".local" / "bin" / "bws",
+        Path("/opt/homebrew/bin/bws"),
+        Path("/usr/local/bin/bws"),
+    )
+
+
+def find_bws() -> str | None:
+    """Resolve `bws` on PATH first, then in common user/system bin locations."""
+    found = which("bws")
+    if found:
+        return found
+    for candidate in _bws_candidates():
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 def missing_tools() -> list[str]:
@@ -219,7 +243,7 @@ class Bitwarden:
 
     def readiness(self) -> list[str]:
         findings = []
-        if not which("bws"):
+        if not find_bws():
             findings.append("bws is missing; run `capstan secrets --install` for Bitwarden CLI setup")
         if not self.token_file.exists():
             findings.append(
@@ -236,7 +260,7 @@ class Bitwarden:
         return findings
 
     def values(self) -> dict[str, str]:
-        bws_bin = which("bws")
+        bws_bin = find_bws()
         if not bws_bin:
             raise SecretsError("bws is not installed; run `capstan secrets --install`")
         token = self._read_token()
@@ -250,7 +274,17 @@ class Bitwarden:
             "HOME": str(Path.home()),
             "BWS_ACCESS_TOKEN": token,
         }
-        completed = subprocess.run(argv, capture_output=True, text=True, env=environment, check=False)
+        for key in NETWORK_PASSTHROUGH_ENV:
+            val = os.environ.get(key)
+            if val:
+                environment[key] = val
+        try:
+            completed = subprocess.run(
+                argv, capture_output=True, text=True, env=environment,
+                timeout=30, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise SecretsError("bws secret list timed out after 30s") from None
         if completed.returncode != 0:
             detail = _first_line(completed.stderr).replace(token, "[redacted]")
             raise SecretsError(f"bws could not list secrets: {detail}")

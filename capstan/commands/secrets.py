@@ -116,7 +116,7 @@ def _scan(workspace: Path, args: argparse.Namespace) -> int:
 
 def _install(spec, args: argparse.Namespace) -> int:
     if spec.provider_name == secrets.PROVIDER_BITWARDEN:
-        if which("bws"):
+        if secrets.find_bws():
             print("  install: bws is already present")
             return OK
         if which("brew"):
@@ -167,7 +167,7 @@ def _init(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespac
           findings: list[str]) -> int:
     provider = spec.provider_name
     if provider == secrets.PROVIDER_BITWARDEN:
-        if not which("bws"):
+        if not secrets.find_bws():
             print("secrets: bws not installed — run `capstan secrets --install` first", file=sys.stderr)
             return DRIFT
         token_file = Path(spec.bws_token_file).expanduser()

@@ -176,10 +176,20 @@ class BitwardenAdapter(unittest.TestCase):
     def test_missing_binary_and_token_are_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             adapter = secrets.Bitwarden(token_file=Path(directory) / "bws.token")
-            with mock.patch.object(secrets, "which", return_value=None):
+            with mock.patch.object(secrets, "find_bws", return_value=None):
                 findings = adapter.readiness()
             self.assertTrue(any("bws is missing" in f for f in findings), findings)
             self.assertTrue(any("no Bitwarden token" in f for f in findings), findings)
+
+    def test_find_bws_falls_back_to_local_bin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local_bws = Path(directory) / ".local" / "bin" / "bws"
+            local_bws.parent.mkdir(parents=True)
+            local_bws.write_text("#!/bin/sh\n")
+            local_bws.chmod(0o755)
+            with mock.patch.object(secrets, "which", return_value=None), \
+                 mock.patch.object(secrets, "_bws_candidates", return_value=(local_bws,)):
+                self.assertEqual(secrets.find_bws(), str(local_bws))
 
     def test_token_must_be_0600_and_non_empty(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -187,13 +197,13 @@ class BitwardenAdapter(unittest.TestCase):
             tok.write_text("0.token.secret\n")
             tok.chmod(0o644)
             adapter = secrets.Bitwarden(token_file=tok)
-            with mock.patch.object(secrets, "which", return_value="/usr/local/bin/bws"):
+            with mock.patch.object(secrets, "find_bws", return_value="/usr/local/bin/bws"):
                 findings = adapter.readiness()
             self.assertTrue(any("not 0600" in f for f in findings), findings)
 
             tok.chmod(0o600)
             tok.write_text("   \n")
-            with mock.patch.object(secrets, "which", return_value="/usr/local/bin/bws"):
+            with mock.patch.object(secrets, "find_bws", return_value="/usr/local/bin/bws"):
                 empty_findings = adapter.readiness()
             self.assertTrue(any("is empty" in f for f in empty_findings), empty_findings)
 
@@ -203,11 +213,6 @@ class BitwardenAdapter(unittest.TestCase):
             raw_token = "0.project.access-token-secret"
             tok.write_text(raw_token + "\n")
             tok.chmod(0o600)
-            adapter = secrets.Bitwarden(
-                token_file=tok,
-                project_id="proj-123",
-                server_url="https://vault.example.com",
-            )
             fake_completed = subprocess.CompletedProcess(
                 args=["bws"],
                 returncode=0,
@@ -219,9 +224,11 @@ class BitwardenAdapter(unittest.TestCase):
             def fake_run(argv, **kwargs):
                 captured["argv"] = argv
                 captured["env"] = kwargs["env"]
+                captured["timeout"] = kwargs["timeout"]
                 return fake_completed
 
-            with mock.patch.object(secrets, "which", return_value="/usr/local/bin/bws"), \
+            with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:8888"}), \
+                 mock.patch.object(secrets, "find_bws", return_value="/usr/local/bin/bws"), \
                  mock.patch.object(secrets.subprocess, "run", side_effect=fake_run):
                 layer = secrets.build(
                     schema.parse({"secrets": {
@@ -234,7 +241,9 @@ class BitwardenAdapter(unittest.TestCase):
                 )
                 self.assertEqual(layer.get("OPENROUTER_API_KEY"), "sk-or-value")
 
+            self.assertEqual(captured["timeout"], 30)
             self.assertEqual(captured["env"]["BWS_ACCESS_TOKEN"], raw_token)
+            self.assertEqual(captured["env"]["HTTPS_PROXY"], "http://127.0.0.1:8888")
             self.assertIn("--server-url", captured["argv"])
             self.assertIn("proj-123", captured["argv"])
 
@@ -242,6 +251,18 @@ class BitwardenAdapter(unittest.TestCase):
             self.assertIn("LLM_KEY=sk-or-value", env_out)
             self.assertNotIn("BWS_ACCESS_TOKEN", env_out)
             self.assertNotIn(raw_token, env_out)
+
+    def test_bws_timeout_is_clean_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tok = Path(directory) / "bws.token"
+            tok.write_text("0.project.tok")
+            tok.chmod(0o600)
+            adapter = secrets.Bitwarden(token_file=tok)
+            with mock.patch.object(secrets, "find_bws", return_value="/usr/local/bin/bws"), \
+                 mock.patch.object(secrets.subprocess, "run",
+                                   side_effect=subprocess.TimeoutExpired(cmd="bws", timeout=30)):
+                with self.assertRaisesRegex(secrets.SecretsError, "timed out after 30s"):
+                    adapter.values()
 
     def test_bws_error_never_leaks_token(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -254,7 +275,7 @@ class BitwardenAdapter(unittest.TestCase):
                 args=["bws"], returncode=1, stdout="",
                 stderr=f"auth error for token {raw_token}\n",
             )
-            with mock.patch.object(secrets, "which", return_value="/usr/local/bin/bws"), \
+            with mock.patch.object(secrets, "find_bws", return_value="/usr/local/bin/bws"), \
                  mock.patch.object(secrets.subprocess, "run", return_value=failed):
                 with self.assertRaises(secrets.SecretsError) as ctx:
                     adapter.values()

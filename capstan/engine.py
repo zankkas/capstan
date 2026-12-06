@@ -33,8 +33,11 @@ class EngineError(RuntimeError):
 
 
 def series_dir() -> Path:
-    """The patches ship inside the package, so a checkout is not needed to install."""
-    return Path(__file__).resolve().parent.parent / "engine" / "series"
+    """The patches ship in engine/series/ in a checkout, or capstan/_series in a wheel."""
+    repo_series = Path(__file__).resolve().parent.parent / "engine" / "series"
+    if repo_series.is_dir():
+        return repo_series
+    return Path(__file__).resolve().parent / "_series"
 
 
 def checkout(directory: str | Path) -> Path:

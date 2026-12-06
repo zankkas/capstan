@@ -204,7 +204,7 @@ bin/capstan stop                          # emergency kill switch (no --commit)
 ## Verification
 
 ```sh
-python3 -m unittest discover -s tests      # 237 offline unit tests
+python3 -m unittest discover -s tests      # 239 offline unit tests
 bin/capstan engine --suite                 # 78 TypeScript engine tests (faux provider)
 bin/capstan secrets --scan                 # secret-shape scan across tracked files
 ```

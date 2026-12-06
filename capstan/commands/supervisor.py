@@ -202,7 +202,7 @@ def _context(args: argparse.Namespace, spec) -> supervisor.Context:
     return supervisor.Context(
         workspace=schema.resolve_workspace(spec, args.config),
         path=supervisor.path_for([sys.executable, which("gh"), which("node"),
-                                  which("npm"), which("sops"), which("age"), which("bws")],
+                                  which("npm"), which("sops"), which("age"), secrets.find_bws()],
                                  supervisor.platform_name()),
         config=config,
         engine_dir=engine.checkout(args.directory or engine.DEFAULT_DIR),
@@ -231,8 +231,12 @@ def _entry_point() -> str:
     candidate = Path(sys.argv[0]).expanduser()
     if candidate.is_file():
         return str(candidate.resolve())
+    for name in (sys.argv[0], "capstan"):
+        found = which(name)
+        if found:
+            return str(Path(found).resolve())
     raise supervisor.SupervisorError(
-        "cannot name the capstan entry point; run this from the checkout's bin/capstan")
+        "cannot name the capstan entry point; run this from `capstan` on PATH or bin/capstan")
 
 
 def engine_serve(args: argparse.Namespace) -> int:
