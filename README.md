@@ -80,9 +80,20 @@ runs through the human gate and `capstan stop` confirms the port is closed.
 
 **Honest caveats.** On macOS, `launchd` user agents only run while a GUI user
 session is logged in — if a Mac reboots unattended, use a Linux host with
-`systemd --user` for always-on runs. External cold-start verification on an
-unseen user's machine is tracked as the remaining v1 milestone in
-[`ROADMAP.md`](ROADMAP.md).
+`systemd --user` for always-on runs.
+
+## Help test v1 on a fresh machine
+
+Everything passes on my own macOS and Linux setups (`228` offline tests and
+`78` engine tests). The one remaining milestone before v1 is complete is an
+**external cold start** — someone who did not build capstan running it on their
+own machine (`ROADMAP.md`).
+
+If you want to kick the tires, paste [`SETUP.md`](SETUP.md) into your coding
+agent, run one test job through the `/approve` gate and `capstan stop`, and open
+an issue telling me what worked or where anything felt unclear. Hardware and OS
+reports (macOS or Linux) help shape v1 directly — see [`ROADMAP.md`](ROADMAP.md)
+and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Go deeper
 
