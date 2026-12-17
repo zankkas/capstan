@@ -1,0 +1,11 @@
+{
+  "name": "capstan",
+  "version": "2.0.2",
+  "author": {
+    "name": "zankkas"
+  },
+  "description": "Runner-agnostic safety and ops for AI coding agents.",
+  "components": {
+    "skills": "./skills"
+  }
+}

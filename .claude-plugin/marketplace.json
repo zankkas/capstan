@@ -1,0 +1,14 @@
+{
+  "name": "capstan",
+  "owner": {
+    "name": "zankkas"
+  },
+  "plugins": [
+    {
+      "name": "capstan",
+      "source": "./",
+      "version": "2.0.2",
+      "description": "Runner-agnostic safety and ops for AI coding agents."
+    }
+  ]
+}

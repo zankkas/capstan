@@ -1,12 +1,45 @@
+<div align="center">
+
+<img src="assets/capstan-mark.svg" alt="capstan mark" width="68" height="68" />
+
 # capstan
 
-[![CLI](https://img.shields.io/badge/CLI-uv%20%7C%20pipx-2b5b84?style=flat-square&logo=python&logoColor=white)](https://github.com/zankkas/capstan#two-minute-quickstart)
-[![Agent Skills](https://img.shields.io/badge/Agent%20Skills-npx%20skills%20add-black?style=flat-square&logo=anthropic)](https://github.com/zankkas/capstan#two-minute-quickstart)
-[![Secrets](https://img.shields.io/badge/Secrets-Bitwarden%20%7C%20SOPS-175DDC?style=flat-square&logo=bitwarden&logoColor=white)](https://github.com/zankkas/capstan#secrets-isolation)
-[![Tests](https://github.com/zankkas/capstan/actions/workflows/ci.yml/badge.svg)](https://github.com/zankkas/capstan/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+**Preflight your host. Isolate your keys. Gate every ship.**
 
-*Runner-agnostic safety and ops for AI coding agents.*
+Runner-agnostic safety and ops for AI coding agents.
+No daemon. No scheduler. Zero dependencies.
+
+<p>
+  <a href="https://github.com/zankkas/capstan/releases"><img src="https://img.shields.io/badge/release-v2.0.2-18181B?style=for-the-badge" alt="Release v2.0.2" /></a>
+  <a href="https://github.com/zankkas/capstan/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/zankkas/capstan/ci.yml?style=for-the-badge&label=CI" alt="CI" /></a>
+  <a href="https://skills.sh/zankkas/capstan"><img src="https://skills.sh/b/zankkas/capstan" alt="skills.sh" height="28" /></a>
+  <a href="https://pypi.org/project/capstan-ops/"><img src="https://img.shields.io/badge/PyPI-capstan--ops-3775A9?style=for-the-badge&logo=pypi&logoColor=white" alt="PyPI capstan-ops" /></a>
+  <a href="https://github.com/zankkas/homebrew-tap"><img src="https://img.shields.io/badge/Homebrew-zankkas%2Ftap-FBB040?style=for-the-badge&logo=homebrew&logoColor=black" alt="Homebrew zankkas/tap" /></a>
+  <a href="https://github.com/marketplace/actions/capstan-agent-guardrails"><img src="https://img.shields.io/badge/Action-v2-2088FF?style=for-the-badge&logo=githubactions&logoColor=white" alt="GitHub Action v2" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-52525B?style=for-the-badge" alt="License: MIT" /></a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/dependencies-0-16A34A?style=flat-square" alt="0 dependencies" />
+  <img src="https://img.shields.io/badge/writes-dry--run%20default-16A34A?style=flat-square" alt="dry-run default" />
+  <img src="https://img.shields.io/badge/gate-human%20%2Fapprove-B91C1C?style=flat-square" alt="human /approve gate" />
+  <img src="https://img.shields.io/badge/runners-Claude%20%7C%20Codex%20%7C%20Cursor%20%7C%20CI-27272A?style=flat-square" alt="Runners" />
+</p>
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/capstan-hero-dark.png" />
+  <img src="assets/capstan-hero-light.png" alt="Capstan four-stage safety pipeline: Preflight, Secrets --exec, Tracker, Human Gate" width="100%" />
+</picture>
+
+<br /><br />
+
+[Install](#two-minute-quickstart) · [Agent Plugins](#agent-plugins) · [The problem](#the-problem) · [Commands](#the-four-commands) · [GitHub Actions](#use-in-github-actions) · [Reference](#go-deeper) · [Plim](https://github.com/zankkas/plim)
+
+</div>
+
+---
 
 Capstan wraps whatever coding agent or pipeline runner you already use: Claude Code, Codex, OpenCode, Machinist, or GitHub Actions. It does not run agents itself. It puts deterministic checks and a human approval gate around the runner you already trust.
 
@@ -28,28 +61,53 @@ Capstan puts a guardrail at each of those four points:
 
 Zero dependencies, four commands, no daemon, no scheduler.
 
+## Agent Plugins
+
+Install the `capstan` skill directly into your coding agent:
+
+- **Universal (`skills.sh` — Claude Code, Codex, Cursor, Antigravity, OpenCode, Copilot):**
+  ```sh
+  npx skills add zankkas/capstan
+  ```
+- **Claude Code (`.claude-plugin`):**
+  ```sh
+  /plugin marketplace add zankkas/capstan
+  /plugin install capstan@capstan
+  ```
+- **OpenAI Codex (`.codex-plugin`):**
+  ```sh
+  codex plugin marketplace add zankkas/capstan
+  codex plugin add capstan@capstan
+  ```
+  Or inside Codex: `$skill-installer https://github.com/zankkas/capstan/tree/main/skills/capstan`
+- **Cursor (`.cursor-plugin`):**
+  Open the setup prompt directly in Cursor: [https://cursor.com/link/prompt?text=Install%20and%20run%20the%20Capstan%20skill%20from%20https%3A%2F%2Fgithub.com%2Fzankkas%2Fcapstan%20%E2%80%94%20capstan%2C%20set%20me%20up](https://cursor.com/link/prompt?text=Install%20and%20run%20the%20Capstan%20skill%20from%20https%3A%2F%2Fgithub.com%2Fzankkas%2Fcapstan%20%E2%80%94%20capstan%2C%20set%20me%20up)
+
+Then tell your agent **"capstan, set me up"**. It asks a few plain-language questions (workspace folder, runner, board, secrets backend), writes `capstan.toml` at your workspace root, previews every change before `--commit`, and verifies each step by reading it back.
+
 ## Two-minute quickstart
 
 Three ways in. Pick one.
 
-**1. Agent Skill (guided Q&A).** Install the skill and hand over the repository:
+**1. Agent Skill (guided Q&A):**
 
 ```sh
 npx skills add zankkas/capstan
 ```
 
-Then tell your agent **"capstan, set me up"**. It asks a few plain-language questions (workspace folder, runner, board, secrets backend), writes `capstan.toml` at your workspace root, previews every change before `--commit`, and verifies each step by reading it back.
-
-**2. Zero-dependency CLI.** Run it without installing, or put it on your `PATH`:
+**2. Zero-dependency CLI (PyPI or Homebrew):**
 
 ```sh
-uvx --from git+https://github.com/zankkas/capstan capstan preflight
+# Run without installing
+uvx --from capstan-ops capstan preflight
 
-uv tool install git+https://github.com/zankkas/capstan
-# or: pipx install git+https://github.com/zankkas/capstan
+# Or install on your PATH
+uv tool install capstan-ops
+# pipx install capstan-ops
+# brew install zankkas/tap/capstan
 ```
 
-**3. GitHub Action.** Add one step to a workflow:
+**3. GitHub Action:**
 
 ```yaml
 - uses: zankkas/capstan@v2

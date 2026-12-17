@@ -1,0 +1,11 @@
+{
+  "name": "capstan",
+  "version": "2.0.2",
+  "description": "Runner-agnostic safety and ops for AI coding agents: preflight, isolated secrets, tracker schema checks, and a GitHub-native human gate.",
+  "author": {
+    "name": "zankkas"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/zankkas/capstan",
+  "skills": "./skills/"
+}

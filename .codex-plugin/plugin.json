@@ -1,0 +1,6 @@
+{
+  "name": "capstan",
+  "version": "2.0.2",
+  "description": "Runner-agnostic safety and ops for AI coding agents.",
+  "skills": "./skills/"
+}

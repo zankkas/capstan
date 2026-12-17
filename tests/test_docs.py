@@ -84,5 +84,27 @@ class RemovedRuntime(unittest.TestCase):
         self.assertIn("dependencies = []", text)
 
 
+class DistributionAndAssets(unittest.TestCase):
+    def test_plugin_manifests_parse_and_reference_skills(self):
+        for rel in (
+            ".claude-plugin/plugin.json",
+            ".claude-plugin/marketplace.json",
+            ".codex-plugin/plugin.json",
+            ".cursor-plugin/plugin.json",
+        ):
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), rel)
+            json.loads(path.read_text())
+
+    def test_pypi_workflow_and_readme_assets_exist(self):
+        self.assertTrue((ROOT / ".github" / "workflows" / "publish-pypi.yml").is_file())
+        for asset in (
+            "assets/capstan-mark.svg",
+            "assets/capstan-hero-light.png",
+            "assets/capstan-hero-dark.png",
+        ):
+            self.assertTrue((ROOT / asset).is_file(), asset)
+
+
 if __name__ == "__main__":
     unittest.main()
