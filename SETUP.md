@@ -1,313 +1,382 @@
 # SETUP (for the agent, not the human)
 
-You have been handed this repository. Someone wants an agent loop that runs on
-their own repositories, parks anything irreversible for their approval, and can be
-stopped with one command.
+You have been handed this repository. Someone wants a safety and ops layer around
+their coding-agent runner: host preflight, isolated secrets, board schema checks,
+and a human decision that lives in GitHub. They should answer a few plain-language
+questions and watch; they edit no files.
 
 **If you are the human reading this:** give your agent the repository and one
 sentence: *"clone this and follow SETUP.md"*. If your agent loads skills from a
-folder, add `skills/capstan/` to it and say *"capstan, set me up"*. They should not have to read this repository to get it.
-You read it; they answer four questions and watch.
+folder, install the skill with `npx skills add zankkas/capstan` and say *"capstan,
+set me up"*. They should not have to read this repository to get it. You read it;
+they ask the questions and verify each layer by reading it back.
 
-The installer is `bin/capstan`. The skill that drives it is
-`skills/capstan/SKILL.md`; read that next, and follow it rather than this file.
-This file is the map: what each layer is, what a pass looks like, and what the
-messages mean when they are not a pass.
+The CLI is `bin/capstan` from a clone, an installed `capstan` (`uv tool install
+git+https://github.com/zankkas/capstan`), or an ephemeral `uvx --from
+git+https://github.com/zankkas/capstan capstan ...`; the commands below work the
+same either way. The skill that drives it is `skills/capstan/SKILL.md`; read that
+next, and follow it rather than this file. This file is the map: what each layer
+is, what a pass looks like, and what the messages mean when they are not a pass.
 
-## What "installed" means
+## What "set up" means
 
-One job runs end to end on the human's own repository and parks for approval.
-They approve it; it completes; the board says so. `capstan stop` then stops both
-the schedule and the engine. If any step needs the author of this repository, it
-is not installed.
+Capstan does not run agent jobs itself. "Set up" means the safety boundary is in
+place around the runner the human chose:
+
+- preflight passes on this host, with any advisory scope note read out loud;
+- `capstan.toml` sits at the workspace root and parses under the v2 schema;
+- the board schema verifies, or was created and re-read as verified (when the
+  human uses a GitHub Project board);
+- the chosen secrets backend is ready, every credential the runner needs appears
+  by name with a `sha256:` digest, and `secrets --scan` is clean;
+- the human has the exact `capstan secrets --workspace "$WS" --exec --keys ... --
+  <runner>` command for their runner, and has seen that the clean child env carries
+  only the named secrets;
+- the human knows where to comment `/approve` or `/decline`, and `capstan gate
+  --issue N` returns the real current status.
+
+If any step needs the author of this repository, it is not set up.
 
 ## What the machine needs
 
-macOS or Linux, and these binaries: `git`, `python3` 3.11+, `gh` authenticated,
-`node` 22.19+ with `npm` (the engine's floor, from its `package.json`), and for
-tier 1 `sops` with `age` and `age-keygen`. On Ubuntu 26.10 `age` is packaged and
-`sops` is not: take the release binary from
-`github.com/getsops/sops/releases` (`sops-<version>.linux.<arch>`) and install it
-on `PATH`. `preflight` checks the host layers; the
-rest announce themselves at theirs, with the command for this host. On Linux the
-schedule needs a user systemd session: `systemctl --user`, and `loginctl
-enable-linger` if nothing is logged in.
+- Python 3.11+ (`tomllib` is stdlib from 3.11), `git`, and `gh` installed and
+  authenticated with the `repo` scope.
+- A secrets backend: `sops` + `age` (or `bws` for Bitwarden Secrets Manager).
+  `capstan secrets --install` installs or names the command for this host.
+- The runner the human already uses (Machinist, Claude Code, Codex, OpenCode, or a
+  CI job) is theirs to install and configure.
+
+Capstan v2 has **no Node/npm requirement** and needs nothing from the retired v1
+runtime. `capstan preflight` checks exactly four groups: `python`, `git`, `gh`, and
+`secrets`.
 
 ## Ask before you touch anything
 
-Four answers, no more. Ask them in plain language, one at a time, and write them
-into `capstan.toml` yourself so the human edits no files.
+Ask these in plain language, one at a time. Write the answers into
+`capstan.toml` and run the commands yourself so the human edits no files.
 
-1. **Which directory should hold the workspace?** The engine's session runs
-   there, the secrets file lives there, and `capstan.toml` lives there. It is not
-   this checkout; a workspace with its own `AGENTS.md` is the normal case.
-2. **Which repositories should the loop watch?** `owner/name`, one or more, and
-   they must be the human's. The loop reads their issues, pull requests and CI
-   status. It opens its mirror issues in the **tracker repository** (question 3),
-   not in each watched one, so a wake cannot create an issue in somebody else's
-   repo.
-3. **Which board?** A Project number and its title. A new one is fine and has the
-   three states capstan wants:
-
+1. **Which directory should be the workspace?** It is where `capstan.toml` and the
+   secrets file live, and where `--exec` starts the runner. It is not this clone; a
+   workspace with its own `AGENTS.md` is the normal case.
+2. **Which runner will you use, and which credential names does it need?** Machinist,
+   Claude Code, Codex, OpenCode, CI, or another command. Ask for secret **names**
+   only (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, ...), never values.
+3. **Which GitHub repository and Project board?** Give the repository as
+   `owner/name` and, if the human uses a Project board, its owner, number, and
+   title. A new board is fine:
    ```sh
    gh project create --owner <login> --title "<title>" --format json   # prints the number
    ```
+   Ask which GitHub login may approve; it defaults to the repository owner (the part
+   before `/`). If the human does not use a Project board, say so and skip the
+   tracker layer; gate and scan still work.
+4. **Which secrets backend?** `sops-age` (default) or `bitwarden` (`bws`). Explain
+   that `env-file` (`tier = 0`) is a plaintext fallback for hosts where neither is an
+   option, and that preflight still reports the missing backend rather than passing
+   silently.
 
-   A board with its own words declares a mapping instead of being renamed (below).
-4. **Which model, and which provider?** `openrouter`, `opencode-go`, or `faux`.
-   `faux/echo` is a deterministic local model: the right choice for proving the
-   loop, useless for real work. The key is a name in the secrets layer, never a
-   value in this conversation.
-
-Never ask for a credential value in chat and never print one. The human pipes it
-in, or types it at a prompt that does not echo.
+Ask before you install anything on a machine that is not yours, in words, in this
+conversation. Never ask for a credential value in chat and never print one. The
+human pipes it in, or types it at a prompt that does not echo. Never post
+`/approve` or `/decline` for the human.
 
 ## The shape of every command
 
 ```sh
 export WS=/absolute/path/to/workspace        # decided in question 1
 export CFG="$WS/capstan.toml"
-bin/capstan <layer> --config "$CFG" ...      # run from the clone
+export CAPSTAN=/path/to/this/clone/bin/capstan   # or just `capstan` if installed
+$CAPSTAN <command> --workspace "$WS" ...     # secrets
+$CAPSTAN <command> --config "$CFG" ...       # tracker and gate
 ```
 
-`capstan.toml` lives **in the workspace**, not in this clone, because a unit has
-no working directory: the engine and the tick are both told the absolute path.
-Writing it into the clone and running from there is the single most common way to
-get a silent default: the schema loads, the secrets layer is empty, and nothing
-says so.
+`capstan.toml` lives **at the workspace root**, not in this clone. The workspace
+resolves from `--workspace DIR` first, else from the directory holding the resolved
+`capstan.toml` (`--config DIR/capstan.toml`, or `./capstan.toml` in the current
+directory). The commands that write, or launch a child that can (`--init`, `--set`,
+`--exec`), require that explicit workspace or config root and refuse when neither
+exists; pure reads (`--scan`, plain status) fall back to the current directory when
+neither is given. Any write path that would escape the workspace — for example
+`[secrets] file = "../escape.yaml"` — is refused with a usage error. There is no
+workspace key inside the config: the config's own directory is the workspace.
 
-Nothing is written without `--commit`: the verb plans, `--commit` writes, and
-every write reads its target back and says whether it now matches. `capstan stop`
-takes no `--commit` flag (only optional `--config`, `--port`, or `--directory`).
+`capstan.toml` accepts `[tracker]`, `[tracker.states]`, and `[secrets]` only. The
+retired v1 `[loop]` table is rejected as an unknown table; do not carry it over.
 
-## The eight layers, each verified before the next
+**The grammar:** the verb says what the command would do, and `--commit` is the only
+thing that writes. It is valid only with `tracker --create`, `secrets --init`,
+`secrets --set`, and `secrets --install`. Without `--commit`, every mutating
+subcommand prints a plan and changes nothing. With `--commit`, the command executes
+the plan, re-reads the target, and reports whether the live state matches. If a
+command printed a plan and exited 0, **nothing happened yet**: say so, and do not
+tell the human a layer is done. Exit codes: `0` ok, `1` drift/findings, `2` usage.
+
+## The six layers, each verified before the next
 
 | # | Layer | Command | A pass looks like |
 |---|---|---|---|
-| 1 | Preflight | `bin/capstan preflight` | six groups, each `ok`, exit 0 |
-| 2 | Workspace | manual (below) | the workspace's own doctor prints `no drift found` |
-| 3 | Tracker | `bin/capstan tracker --config "$CFG" --create` | `planned: nothing to do`, or a plan you then `--commit` |
-| 4 | Secrets | `bin/capstan secrets --config "$CFG" --workspace "$WS" --init --commit` | `verified: the secrets layer is ready` |
-| 5 | Engine | `bin/capstan engine --install --commit` | `verified: the engine is at the pinned tree` |
-| 6 | Glue | `bin/capstan loop --config "$CFG" --tick` | the candidate it would wake, `dry run, nothing written` |
-| 7 | Supervisor | `bin/capstan supervisor --config "$CFG" --install --commit` | `verified: the engine answers and the schedule is loaded` |
-| 8 | Kill switch | `bin/capstan stop --config "$CFG"` | `stopped: no capstan units are loaded and nothing answers on the port` |
+| 1 | Preflight | `$CAPSTAN preflight` | four groups `ok`, exit 0; any advisory note read out loud |
+| 2 | Workspace + config | write `capstan.toml` at the workspace root | the config parses; every command header names the expected absolute path |
+| 3 | Tracker | `$CAPSTAN tracker --config "$CFG" --create` | `tracker: ok` or a `planned:` list you then `--commit` |
+| 4 | Secrets | `$CAPSTAN secrets --config "$CFG" --init --commit` | `verified: the secrets layer is ready`; names + `sha256:` digests; `--scan` ok |
+| 5 | Runner via `--exec` | `$CAPSTAN secrets --workspace "$WS" --exec --keys K1,K2 -- <runner>` | the runner starts in a clean env with only the named secrets; its exit code propagates |
+| 6 | Gate / Action | `$CAPSTAN gate --issue N --repo <owner/name>` | approved / declined / pending / unauthorized as appropriate; exit 0 only on owner approval |
 
-**1. Preflight.** Platform, supervisor, python 3.11+, git, `gh` authentication
-and scopes, disk. It fails closed with the fix in the message. Two scope facts:
-`repo` is required, `read:project` is enough to read a board, and creating a
-board's schema needs `project` (`gh auth refresh -s project`).
-
-**2. Workspace.** Capstan has no command for this layer, because it installs
-someone else's workspace rather than owning one. If the workspace is a Plim
-checkout, follow its `SETUP.md`: clone it, run its onboarding skill, then
-`python3 scripts/doctor.py` until it prints `no drift found`. If it is a plain
-directory, point `[loop] workspace` at it and move on; capstan depends only on the
-directory existing and being where the agent should work. A workspace that is a
-git repository gives the run its history (the gather phase reads it, and in a
-plain directory it reports "not a git repository" and carries on.
-
-**3. Tracker.** The plan creates the `Status` single-select and the `run` label
-when they are missing. On a fresh project `Status` already exists with the three
-states capstan wants, so the usual plan is one step: the label.
+### 1. Preflight
 
 ```sh
-bin/capstan tracker --config "$CFG" --create            # plan
-bin/capstan tracker --config "$CFG" --create --commit   # write, re-read, verify
+$CAPSTAN preflight            # human output
+$CAPSTAN preflight --json     # {"python": [], "git": [], "gh": [], "secrets": []}
 ```
 
-A board that already holds items refuses to be written until you repeat its title
-with `--confirm "<title>"` (project numbers are per-owner, and a wrong number
-writes into somebody's live board. A board that says `Ready` where capstan says
-`Todo` is mapped, not renamed:
+Fail-closed checks in four groups: `python` (>= 3.11), `git` (present and runnable),
+`gh` (installed, authenticated, `repo` scope), and `secrets` (either `sops` + `age`
+or `bws` installed). Exit 0 when all groups are clean, 1 otherwise. Show the output
+verbatim; fix what a finding names and re-run before continuing.
+
+One advisory is not a failure: when the token lacks the `project` scope
+(`read:project` alone is enough to read a board, not to create fields), preflight
+prints
+
+```text
+  note: the token cannot create project fields; `tracker --create --commit` will need `gh auth refresh -s project`
+```
+
+Creating the Project schema needs the `project` scope. Reading a Project board
+needs `read:project` (or `project`); the human gate, the secret scan, and label
+reads need only `repo`. Tell the human that note when it appears, and run
+`gh auth refresh -s project` before a committed tracker write if the plan needs it.
+
+### 2. Workspace and config
+
+Write `capstan.toml` at the workspace root yourself. Start from
+`examples/capstan.toml`. Keep only the tables you need:
 
 ```toml
 [tracker]
 owner = "<login>"
-number = <n>
-repo = "<owner/name>"      # labels and mirror issues live here
+number = 1
+repo = "<owner/name>"
+field = "Status"        # default
+label = "run"           # default
 
-[tracker.states]
+[tracker.states]        # only when the board already uses other words
 todo = "Ready"
 in_progress = "In progress"
 done = "Done"
+
+[secrets]
+provider = "sops-age"   # "sops-age" (default) | "bitwarden" | "env-file"
+# project_id = "<bitwarden-project-uuid>"
+# server_url = "https://vault.example.com"
 ```
 
-**4. Secrets.** `sops + age` is the default (`provider = "sops-age"`), or set `provider = "bitwarden"` to pull secrets from Bitwarden Secrets Manager (`bws`). Pass `--workspace "$WS"`: the command writes the secrets file **where it runs**, and the loop reads it from the workspace. Check the absolute path printed in the header.
+A board that says `Ready` where capstan expects `Todo` is **mapped**, never renamed.
+Unknown keys or unknown tables are refused rather than silently ignored; a stale
+`[loop]` table from v1 fails with `unknown table(s): loop; known tables are tracker,
+secrets`.
+
+### 3. Tracker
+
+The plan creates the single-select field (default `Status`) with the three states
+(`Todo`, `In Progress`, `Done`, mappable via `[tracker.states]`) and the `run` label
+in the tracker repository. On a fresh project `Status` usually already exists with
+the three options, so the plan is often just the label.
 
 ```sh
-bin/capstan secrets --config "$CFG" --workspace "$WS" --install          # brew runs; apt/pacman or bws hints are printed
-bin/capstan secrets --config "$CFG" --workspace "$WS" --init --commit    # creates 0600 age key + .sops.yaml, or 0600 bws token
-printf '%s' "$VALUE" | bin/capstan secrets --config "$CFG" --workspace "$WS" --set DPI_TOKEN --commit
-printf '%s' "$VALUE" | bin/capstan secrets --config "$CFG" --workspace "$WS" --set OPENROUTER_API_KEY --commit
-bin/capstan secrets --config "$CFG" --workspace "$WS"                    # every name, and sha256 of each value
-bin/capstan secrets --config "$CFG" --workspace "$WS" --scan             # high-confidence shapes in tracked files
+$CAPSTAN tracker --config "$CFG" --create            # plan: read it out loud
+$CAPSTAN tracker --config "$CFG" --create --commit   # write, re-read, verify
 ```
 
-`DPI_TOKEN` is the engine's own token and is required: the engine refuses to
-start with a token shorter than 32 characters, so make it a long random string
-rather than a word. `OPENROUTER_API_KEY` is the provider key
-(`OPENCODE_API_KEY` for `opencode-go`); note that `judge = "model"` always reads
-`OPENROUTER_API_KEY`. A read prints `sha256:<12 hex>` as proof the value is readable,
-with no way back to it. For `sops-age`, the identity lives outside the workspace
-at `~/.capstan/age.key` (`[secrets] key`) and `secrets.enc.yaml` can be committed;
-for `bitwarden`, store your machine-account token at `~/.capstan/bws.token`
-(`0600`) and manage secret values inside Bitwarden. Tier 0 (`tier = 0` or
-`provider = "env-file"`) uses a plaintext `secrets.env` at `0600` when neither
-`sops` nor `bws` is an option.
+A pass is `tracker: ok` on a read-only check, `planned: nothing to do` on a board
+that already matches, or `verified: board now carries the schema` after a committed
+write. A board that already holds items refuses to be written until you repeat its
+title with `--confirm "<title>"` (project numbers are per-owner, and a wrong number
+writes into somebody's live board). Existing option IDs and order are preserved; a
+wrong-type field is reported as a manual step, never retyped. A field that says
+`In progress` where capstan expects `In Progress` is a mapping line, not a rename.
 
-**5. Engine.** Pi Durable at a pinned commit, plus capstan's six-patch series.
-Needs `node` and `npm`, and takes minutes.
+### 4. Secrets
+
+`sops-age` is the default (`provider = "sops-age"`): `secrets.enc.yaml` in the
+workspace, the `age` identity outside it at `~/.capstan/age.key` (`0600`), and
+`.sops.yaml` written in the workspace. Set `provider = "bitwarden"` to pull values
+from Bitwarden Secrets Manager through `bws` with a token at `~/.capstan/bws.token`
+(`0600`). `--workspace` or the config root is required for every write; check the
+absolute path printed in the header.
 
 ```sh
-bin/capstan engine --install --commit    # clone, pin, patch, install deps
-bin/capstan engine --suite               # type check and tests, faux model, no network
-bin/capstan engine                       # is this checkout the one capstan recognises?
+$CAPSTAN secrets --config "$CFG" --install               # plan; add --commit for userland installs
+$CAPSTAN secrets --config "$CFG" --init --commit         # age identity + .sops.yaml + empty file, or stores bws token
+printf '%s' "$VALUE" | $CAPSTAN secrets --config "$CFG" --set OPENROUTER_API_KEY --commit
+$CAPSTAN secrets --config "$CFG"                        # names and sha256:<12 hex> only
+$CAPSTAN secrets --config "$CFG" --scan                 # high-confidence shapes in tracked files
 ```
 
-**If you move the engine, move it in both places.** `engine` and `supervisor` both
-take `--directory`, and the supervisor's units are only as good as the checkout it
-was told about: run `supervisor --install` without `--directory` after installing
-the engine somewhere else and the units will happily run the *default* checkout,
-if one exists. The install prints the engine directory it is about to use; read
-that line.
+- `--install [--commit]` installs `sops` + `age` when a userland package manager is
+  available, or prints the `bws` instructions and the `env-file` tradeoff. It does
+  not need a workspace.
+- `--init [--commit]` creates the identity (`~/.capstan/age.key`, `0600`),
+  `.sops.yaml`, and an empty `secrets.enc.yaml`; for `bitwarden`, it stores the
+  token at `~/.capstan/bws.token` or prints what is missing; for `env-file`, it
+  creates `secrets.env` at `0600`.
+- `--set NAME [--commit]` reads the value from stdin or a no-echo prompt. For
+  `bitwarden`, values are managed in the vault, so `--set` is refused.
+- The status command prints only names and `sha256:<12 hex>` digests, proof a value
+  is readable with no way back to it. For the human, list the names they must set
+  and let them pipe each value in; never type a value into a command line, a file,
+  or a chat message.
+- `--scan [--strict]` fails on high-confidence secret shapes in tracked files
+  (`tests/` is allowlisted unless `--strict`). The value is never printed.
+- On a host without `sops` or `bws`, explain what `tier = 0` (`provider =
+  "env-file"`) trades off — a plaintext `secrets.env` at `0600` — before using it,
+  and note that preflight keeps reporting the missing backend because `env-file` is
+  an explicit fallback, not a silent pass.
 
-The check is a trust boundary: a checkout whose tree does not match the pinned
-one is reported, not run. Two things that look like mistakes and are not: an
-existing checkout is never overwritten, and `--directory` must not point at
-`<clone>/engine` (that path is this repository's patch series, not a checkout).
-The default is `~/.capstan/engine`, and a relative `--directory` is resolved to an
-absolute path before anything runs.
+A pass is `verified: the secrets layer is ready`, every required credential listed
+with a `sha256:` digest, `--set` printing `verified: read back as sha256:...`, and
+`--scan` printing `scan: ok`.
 
-**6. Glue.** The watcher, judge and wake.
+### 5. Runner via `--exec`
 
-```toml
-[loop]
-workspace = "/absolute/path/to/workspace"
-state = "~/.capstan/loop"       # the ledger; the scheduler and your shell read this key
-repos = ["<owner/name>"]
-schedule = "every 15 minutes"   # stored; the supervisor renders it
-budget = 0.05                   # the most one tick may spend deciding
-judge = "rules"                 # rules | model | external
-job = "release-check"           # the engine job a wake starts
-engine = "http://127.0.0.1:4780"
-session = "capstan"
-model = "faux/echo"             # or openrouter/<model-id>; the supervisor needs it
-```
+Hand the runner one credential by wrapping its command:
 
 ```sh
-bin/capstan loop --config "$CFG"                    # is it wired? reads only
-bin/capstan loop --config "$CFG" --tick             # what is new (writes nothing)
-bin/capstan loop --config "$CFG" --tick --commit    # judge, wake, mirror
-bin/capstan loop --config "$CFG" --sync --commit    # catch the board up with the runs
+$CAPSTAN secrets --workspace "$WS" --exec --keys OPENROUTER_API_KEY -- <runner-command...>
+# e.g.
+$CAPSTAN secrets --workspace "$WS" --exec --keys OPENROUTER_API_KEY -- claude
 ```
 
-A committed tick creates the loop's session if it is missing, so a wake works
-before the supervisor exists. `loop` prints the ledger it is using: that one line
-is how you find out that two commands disagree about it. `judge = "rules"` is the default and it is not a
-rubber stamp: to wake, an issue must be at least 80 characters and carry
-`## Files` and `## Rollback` sections, so the run knows what it touches and how to
-undo it. An issue that does not is escalated, not woken. Every candidate carries a
-key that cannot double-fire; an unreachable engine blocks the wake instead of
-consuming the candidate, and a candidate blocked that way is tried again next
-tick.
+What the child gets: a clean environment containing only `PATH`, `HOME`, `LANG`, and
+exactly the secrets named by `--keys`, as env vars of the same name. `PATH` is
+constructed, not inherited: package-manager dirs, `~/.local/bin` (where `uv tool`,
+Claude Code, and other userland runners tend to live), then system dirs. Ambient
+shell variables and vault tokens (`BWS_ACCESS_TOKEN`, `SOPS_AGE_KEY_FILE`) are
+never inherited. The child's working directory is the workspace, the child's exit
+code is propagated, and a missing named secret fails before the child starts. With
+`--keys` omitted, the child still gets a clean env with zero secrets. `--json` is
+not valid with `--exec` because the child owns stdout. Because the child can write,
+`--exec` needs an explicit workspace: `--workspace DIR`, or a resolved
+`capstan.toml` root; it does not guess the current directory.
 
-**The gate.** A wake is one thing; finishing it is another. When the run reaches
-work that cannot be undone, the engine holds it and the mirror says **Needs you**.
-The decision is made on that issue (comment `/approve` or `/decline`) or from
-the terminal:
+A runner must be findable on that constructed `PATH`; if it is installed somewhere
+else, name it by absolute path after `--`.
+
+Verify the environment without printing a secret value — for example, run this
+probe (substitute a real secret name) instead of `/usr/bin/env`:
 
 ```sh
-bin/capstan gate --config "$CFG"                     # what is parked, with its task number
-bin/capstan gate --config "$CFG" --approve 12 --commit
+$CAPSTAN secrets --workspace "$WS" --exec --keys OPENROUTER_API_KEY -- /bin/sh -c \
+  'test -n "$OPENROUTER_API_KEY" && echo named-secret-present; test -z "$BWS_ACCESS_TOKEN" && echo no-vault-token; test -z "$SOME_AMBIENT_VAR" && echo no-ambient'
 ```
 
-The next `--tick` or `--sync` reads the newest decision comment and sends it to
-the engine once. Only the board owner's comment counts.
+A pass is the probe showing only the named-secret marker plus no-vault-token and
+no-ambient markers, and the runner itself starting under that command. Running the
+runner is the human's call; do not start a job they did not ask for.
 
-**7. Supervisor.** launchd on macOS, systemd on Linux. It needs `[loop] model`
-and an installed engine, and it refuses to install without either.
+### 6. Gate and optional action
+
+A decision is a comment line starting with `/approve` or `/decline`, followed by a
+space or the end of the line (case-insensitive; trailing text allowed), posted by
+the authorized owner on the issue. The owner
+defaults to the repository owner (the part before `/` in `owner/name`); `--owner
+LOGIN` names a different login, and `--repo owner/name` defaults to `[tracker] repo`
+in `capstan.toml`.
 
 ```sh
-bin/capstan supervisor --config "$CFG" --install                # plan: the unit files and commands
-bin/capstan supervisor --config "$CFG" --install --commit       # write, load, wait, create the session
-bin/capstan supervisor --config "$CFG"                          # is each half running?
+$CAPSTAN gate --issue 42 --repo <owner/name>
+$CAPSTAN gate --issue 42 --json
 ```
 
-`--state-dir` (default `~/.capstan`) decides where the logs and the engine's data
-go, and it is resolved to an absolute path. The **ledger is not there**: it is
-`[loop] state`, read by the unit and by a hand-run `loop` alike. Two ledgers means
-two wakes for one issue, which is the quietest way to burn a budget. A pass is not "the files exist": the
-install waits for the engine to answer on its port, creates the loop's session,
-and reads the port again afterwards. An engine that answered once and then died is
-a failure with its own error attached, not a footnote. Then it fires on its own:
-immediately on macOS (`RunAtLoad`), about two minutes later on Linux
-(`OnActiveSec`), and once per `[loop] schedule` after that. Read where that host
-already looks (`<state-dir>/logs/tick.log` on macOS, `journalctl --user -u
-capstan-tick.service` on Linux) rather than assuming it ran.
+The latest owner decision wins. An unauthorized comment never overrides an owner
+decision; an unauthorized decision with no owner decision is reported
+`unauthorized`. Exit `0` only when the latest owner decision is `/approve`; exit `1`
+for pending, declined, unauthorized, or a GitHub read error; exit `2` for usage
+errors. `capstan gate` only reads — it never posts a comment or approves anything.
 
-**8. Kill switch.**
-
-```sh
-bin/capstan stop --config "$CFG"                 # no flag, by design
-bin/capstan supervisor --config "$CFG" --remove --commit
-```
-
-`stop` unloads both units, stops an engine started by hand **at capstan's own
-checkout**, and refuses to claim success until the port is closed. An engine
-somewhere else on the host is not touched. On Linux it disables the units as well,
-because a kill switch a reboot undoes is not one.
+Tell the human how to decide: comment `/approve` or `/decline` on the issue. They
+can check the current status from a terminal with `capstan gate --issue N`. If they
+want the gate in CI, show the composite-action snippet from `README.md` and remind
+them the calling workflow needs `permissions: issues: read` (and `contents: read`
+for checkout). Never post `/approve` or `/decline` yourself, not to test and not to
+prove anything works.
 
 ## When it is not a pass
 
 | The message | What it means |
 |---|---|
-| `gh is missing` / `gh is not installed` | install it, then `gh auth login` |
-| `gh token lacks scopes: repo` | run the `gh auth refresh` line it prints |
-| `the token cannot create project fields` | `gh auth refresh -s project`; reading is unaffected |
-| `already holds N item(s) … --confirm "<title>"` | say which board you mean; nothing was written |
-| `'Status' is text, not single-select` | a human decides; capstan will not retype a live field |
-| `sops is missing` / `no age identity` | `secrets --install`, then `--init --commit` |
-| `Unable to locate package sops` | this distro does not package it; take the release binary |
-| `no encrypted secrets at …` | the secrets were written somewhere else: pass `--workspace` |
-| `the series and the pin disagree` | the checkout is not the pinned one; install into a clean directory |
-| `the engine is not answering at …` | start it (`supervisor --install --commit`) before a committed tick |
-| `the engine has no session` | set `[loop] model`; a committed tick then creates it |
-| `Unknown model openrouter/…` | the engine validates against its catalogue (`GET /v1/device/models`); use one of those ids, or `faux/echo` |
-| `DPI_TOKEN is missing or shorter than 32 characters` | the token is a word, not a key; `secrets --set` again |
-| `the engine did not answer on port N` | read the line after it; it is the engine's last error |
-| `port 4780 is still listening` | something else holds it (and a port that accepts a connection is not an engine; pick another port) |
-| `engine unit` crash loop | the unit points at a directory that is not the pinned checkout |
-| `FileNotFoundError: gh` in the tick log | the unit's `PATH` lacks `gh`; re-run the install from a shell where `gh` resolves |
-| `ignored a /approve … from '<login>'` | the decision has to come from the board's owner; nothing was sent |
-| two runs for one issue | the ledger is in two places: check `[loop] state` against the ledger line `loop` prints |
-| `waiting: run #N is not visible from the engine` | the ledger remembers a run from a previous engine; give each install its own `[loop] state` |
+| `python 3.10 is too old; capstan needs 3.11+` | upgrade Python on this host |
+| `git is missing; the workspace is a repository` / `git is present but not runnable: …` | install or repair `git` |
+| `gh is missing; the board checks and the human gate read GitHub through it` | install `gh`, then `gh auth login` |
+| `gh is not authenticated; run \`gh auth login\`` | authenticate `gh` |
+| `gh token lacks scopes: repo; run \`gh auth refresh -s repo\`` | run the printed refresh line |
+| `note: the token cannot create project fields; …` | advisory: `gh auth refresh -s project` before `tracker --create --commit` |
+| `no secrets backend: sops, age missing and bws not found; run \`capstan secrets --install\`, or choose provider = "env-file" (tier 0) in capstan.toml` | install a backend, or explicitly accept the plaintext fallback (preflight keeps reporting it) |
+| `secrets: no workspace — pass --workspace DIR or run where capstan.toml lives` | `--init`, `--set`, or `--exec` without an explicit workspace/config root; re-run with `--workspace` or a `capstan.toml` root |
+| `secrets: workspace <path> does not exist or is not a directory` | fix `--workspace` |
+| `secrets: secrets file '../escape.yaml' escapes workspace <dir>` | a config write path leaves the workspace; fix `[secrets] file`; nothing was written |
+| `secrets: <config>: unknown table(s): loop; known tables are tracker, secrets` | a v1 config table survived; delete `[loop]` |
+| `secrets: <config>: unknown key(s) in [tracker]` / `[secrets]` | remove the key; the message lists the known keys |
+| `secrets: <config> has no [tracker] or [secrets] table` | the config is empty; write the table you need |
+| `secrets: <config> does not exist` | fix `--config`; an explicit path is never silently defaulted |
+| `secrets: no secret named 'NOPE' in env file` (or `in sops + age` / `in bitwarden`) | set that name or correct `--keys`; `--exec` fails before starting the child |
+| `secrets: fix the findings above before setting a value` | the layer is not ready; run `--init --commit` and re-check |
+| `secrets: sops, age not installed — nothing can be created yet; run \`capstan secrets --install\` and follow what it prints` | install the backend, then `--init --commit` |
+| `no age identity at <path>; run \`capstan secrets --init --commit\`` / `age identity <path> is 0o644, not 0600; run \`chmod 600\` on it` | create the identity, or fix its mode |
+| `no encrypted secrets at <path>; run \`capstan secrets --init --commit\`` | no secrets file in the workspace; check which workspace resolved |
+| `no env file at <path>; run \`capstan secrets --init --commit\`` / `env file <path> is 0o644, not 0600; it holds plaintext` | init the env-file, or fix its mode |
+| `no Bitwarden token at <path>; run \`capstan secrets --init --commit\`` / `bws is missing; run \`capstan secrets --install\` for Bitwarden CLI setup` | store the token or install `bws` |
+| `secrets: Bitwarden secrets are managed in Bitwarden Secrets Manager (\`bws secret create\` or the Bitwarden vault), not written locally` | `--set` is not used with `bitwarden`; add the value in the vault instead |
+| `secrets: <file> is not a git repository; the gate reads tracked files` | run `--scan` against a git workspace |
+| `secrets: empty value, nothing stored` / `secrets: empty token, nothing stored` | the pipe or prompt was empty; nothing was written |
+| `secrets: --json is not used with --exec; the child owns stdout` | drop `--json` from an `--exec` call |
+| `secrets: --exec needs a command — \`capstan secrets --exec [--keys K1,K2] -- <command...>\`` | put the command after `--` |
+| `secrets: --keys is only used with --exec` / `secrets: --strict is only used with --scan` | flags on the wrong subcommand |
+| `tracker: need an owner, a project number and a repo — pass --owner/--number/--repo or set them under [tracker] in capstan.toml` | complete the board question or `[tracker]` |
+| `tracker: <owner>/#<n> “<title>” already holds N item(s). Re-run with --confirm "<title>" if that is the board you mean.` | populated-board guard; nothing was written; confirm the exact title |
+| `tracker: this token can read a project but not write one; the plan needs the \`project\` scope — run \`gh auth refresh -s project\`` | refresh the token, then re-run `--commit` |
+| `project has no 'Status' field; there is nowhere to record run state` / `'Status' is text, not single-select` / `'Status' is missing options: …` / `label 'run' is missing; agent-run issues cannot be told from roadmap issues` | tracker findings; with `--create` they become a plan, and a wrong-type field is a `manual:` step a human must fix |
+| `the board says 'In progress' where capstan expects 'In Progress' — map it in capstan.toml instead of renaming it` | add `[tracker.states]`; do not rename live options |
+| `gate: no repository — pass --repo owner/repo or set it under [tracker] in capstan.toml` | pass the repo or set `[tracker] repo` |
+| `gate: repo must be owner/name, got '…'` | fix the slug |
+| `gate: --owner needs a GitHub login` | pass a login, not an empty string |
+| `capstan gate: error: the following arguments are required: --issue` | gate needs `--issue N` |
+| `capstan: error: --commit needs --create` / `--commit needs --init, --set or --install` | `--commit` only belongs to the four write paths |
+| `gate: <error>` (stderr, exit 1) or JSON `"status": "error"` + `"error": "…"` | `gh` could not read the issue; fix auth/network and re-run; no decision was inferred |
 
 ## The acceptance run
 
-1. Preflight passes, and the human has watched each layer print `ok`.
-2. The engine is loaded and answers. `bin/capstan supervisor --config "$CFG"` has
-   no findings.
-3. On the human's repository, an issue exists that cites its own files and
-   rollback. `loop --tick --commit` wakes it and opens a mirror issue carrying the
-   `run` label, at In Progress.
-4. The run reaches its approval gate: the mirror reads **Needs you**.
-5. The human decides: `/approve` on the mirror, or `gate --approve <task> --commit`.
-   The run completes.
-6. `loop --sync --commit` moves the mirror to Done and closes it, and the next
-   tick judges nothing.
-7. `capstan stop` stops the schedule and the engine; `supervisor` then finds
-   nothing running.
+1. `capstan preflight` exits 0 with all four groups `ok`, and the human has watched
+   it. Any advisory scope note is read out loud.
+2. `capstan.toml` sits at the workspace root and every command header names the
+   expected absolute path.
+3. If a board is used: `tracker --create` was read out loud, then `--create
+   --commit` printed `verified: board now carries the schema` (or the board was
+   already matching: `tracker: ok` on a read-only check, `planned: nothing to
+   do` on `--create`).
+4. `secrets --init --commit` printed `verified: the secrets layer is ready`; each
+   credential the runner needs appears by name with a `sha256:` digest; `secrets
+   --scan` is clean.
+5. The human's runner command is wrapped in `capstan secrets --workspace "$WS"
+   --exec --keys K1,K2 -- <runner>`; a harmless probe confirms only the named
+   secrets and no ambient or vault tokens. The runner's exit code propagates.
+6. `capstan gate --issue N --repo <owner/name>` returns the real current status for
+   a real issue; the human knows to comment `/approve` or `/decline`, and (if used)
+   the composite action is wired with `permissions: issues: read`.
 
-Steps 4 and 5 are the part this file cannot do for you: the gate is real, and its
-decision is the human's. Never approve on their behalf, not to test and not to
-prove the loop works.
+Step 6 is the part this file cannot do for you: the gate is real, and its decision
+is the human's. Never approve on their behalf, not to test and not to prove the
+setup works.
 
 ## Hard bounds
 
-- **Do not install on a machine that is not yours** without the owner saying so,
-  in words, in this conversation.
-- **Do not edit generated unit files by hand.** Re-run the install; the plan is
-  the source.
-- **Never write a secret to a file, a log or a chat.** If a command would print
-  one, it is the wrong command.
+- **Do not install on a machine that is not yours** without the owner saying so, in
+  words, in this conversation.
+- **Do not write a secret to a file, a log, or a chat.** If a command would print
+  one, it is the wrong command. Values go in through stdin or a no-echo prompt only.
+- **Do not edit `secrets.enc.yaml`, `~/.capstan/age.key`, or `~/.capstan/bws.token`
+  by hand.** Re-run the command that generates them, or have the human do it.
+- **Never write outside the workspace.** The workspace guard exists for a reason;
+  do not route around it.
+- **A finding is not noise.** Every command that reports findings exited non-zero
+  on purpose; escalating it is the job, deciding it is fine is not.

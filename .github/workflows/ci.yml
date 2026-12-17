@@ -19,6 +19,7 @@ jobs:
       - name: run unit tests (isolated HOME)
         run: |
           mkdir -p /tmp/capstan-ci-home
-          HOME=/tmp/capstan-ci-home python3 -m unittest discover -s tests -v
+          python3 -m pip install --quiet pytest
+          HOME=/tmp/capstan-ci-home python3 -m pytest -q
       - name: run secret scan
-        run: python3 bin/capstan secrets --scan
+        run: python3 -m capstan.cli secrets --scan

@@ -7,6 +7,7 @@ parent's environment.
 """
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,6 +70,14 @@ class Facade(unittest.TestCase):
         self.assertIn("/opt/homebrew/bin", secrets.child_path("darwin"))
         self.assertNotIn("homebrew", secrets.child_path("linux"))
         self.assertTrue(secrets.child_path("linux").startswith("/usr/local/bin"))
+
+    def test_child_runs_in_the_requested_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            layer = secrets.Secrets(FakeAdapter({"api": "s3cret-value"}))
+            completed = layer.exec(
+                [sys.executable, "-c", "import os; print(os.getcwd())"], cwd=directory)
+            self.assertEqual(completed.returncode, 0)
+            self.assertEqual(completed.stdout.strip(), str(Path(directory).resolve()))
 
 
 class EnvFileAdapter(unittest.TestCase):

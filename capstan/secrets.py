@@ -1,15 +1,13 @@
 """Secrets: one interface, adapters behind it, and plaintext that never lands on disk.
 
-The loop runs unattended under launchd or systemd, which means it cannot ask a
-human to unlock anything. That single constraint rules out the keychain on both
-promised hosts — a VPS has none, and a Mac that rebooted without a GUI login has
-a locked one — and it is why the age identity is a 0600 file outside the
-workspace.
+Runners are launched by scripts and CI jobs that cannot ask a human to unlock a
+keychain — a VPS has none, and a machine that rebooted without a GUI login has a
+locked one — which is why the age identity is a 0600 file outside the workspace.
 
-The second constraint is the runtime: the loop's own agent has a shell. An
+The second constraint is the runtime: any agent capstan launches has a shell. An
 exported environment is therefore readable by typing `env`, and on Linux from
 `/proc/<pid>/environ`. Secrets leave this module by name, into one child, or not
-at all.
+at all. `Secrets.exec()` is the boundary that enforces it.
 """
 from __future__ import annotations
 
@@ -32,14 +30,22 @@ DEFAULT_SOPS_FILE = "secrets.enc.yaml"
 SOPS_CONFIG = ".sops.yaml"
 
 # A scheduled child gets this by default when PATH is not explicitly passed.
-# Launchd and systemd units read no shell profile, so PATH is written per
-# platform (a Linux child has no Homebrew prefix).
+# A child launched by a scheduler reads no shell profile, so PATH is written
+# per platform (a Linux child has no Homebrew prefix).
 MACOS_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 LINUX_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
 def child_path(platform: str | None = None) -> str:
-    return MACOS_PATH if (platform or sys.platform) == "darwin" else LINUX_PATH
+    """The PATH a child gets, written out rather than inherited.
+
+    `~/.local/bin` is where `uv tool`, Claude Code, and other userland runners tend
+    to live, so it is included even though the ambient PATH is not.
+    """
+    local = str(Path.home() / ".local" / "bin")
+    base = MACOS_PATH if (platform or sys.platform) == "darwin" else LINUX_PATH
+    head, _, tail = base.partition(":")
+    return f"{head}:{local}:{tail}"
 
 TIER_ENV_FILE, TIER_SOPS_AGE = 0, 1
 PROVIDER_ENV_FILE = "env-file"
@@ -95,7 +101,7 @@ class Adapter(Protocol):
 
 @dataclass
 class Secrets:
-    """The interface the engine talks to, whichever adapter is underneath."""
+    """The interface every command and runner talks to, whichever adapter is underneath."""
 
     adapter: Adapter
     _cache: dict[str, str] | None = dc_field(default=None, repr=False)
@@ -130,15 +136,16 @@ class Secrets:
 
     def exec(self, argv: list[str], env: dict[str, str] | None = None,
              timeout: float | None = None, extra: dict[str, str] | None = None,
-             capture: bool = True) -> subprocess.CompletedProcess:
+             capture: bool = True, cwd: str | Path | None = None) -> subprocess.CompletedProcess:
         """Run a child with a minimal environment plus exactly the named secrets.
 
         env maps the child's variable name to the secret's name — `{"OPENAI_API_KEY":
         "openai"}` — so a child receives one credential it was given, not every
-        credential the loop owns. `extra` carries ordinary, non-secret settings
+        credential the vault owns. `extra` carries ordinary, non-secret settings
         (a provider name, a port); secrets are applied last and win, so a caller's
-        extra can never shadow a credential. `capture=False` lets a long-lived
-        child write to the unit's log instead of a pipe nobody drains.
+        extra can never shadow a credential. `capture=False` gives the child this
+        process's stdio, which is what a runner launched from a terminal needs.
+        `cwd` is the workspace the child runs in; it does not widen the environment.
         """
         child = {"PATH": child_path(), "HOME": str(Path.home()),
                  "LANG": os.environ.get("LANG", "en_US.UTF-8")}
@@ -147,7 +154,7 @@ class Secrets:
         for variable, secret in (env or {}).items():
             child[variable] = self.get(secret)
         return subprocess.run(argv, capture_output=capture, text=True, env=child,
-                              timeout=timeout, check=False)
+                              cwd=cwd, timeout=timeout, check=False)
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,107 @@
+name: "Capstan"
+description: "Runner-agnostic safety checks for AI coding agents: a GitHub-native human gate or a secret scan."
+author: "zankkas"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "What to run: `gate` (read an issue's /approve or /decline decision) or `scan` (scan tracked files for secret-shaped strings)."
+    required: true
+    default: "gate"
+  issue:
+    description: "Issue number to read for `mode: gate`."
+    required: false
+    default: ""
+  repo:
+    description: "Repository slug `owner/name` for `mode: gate` (default: the current repository)."
+    required: false
+    default: ""
+  owner:
+    description: "GitHub login allowed to decide for `mode: gate` (default: the repository owner)."
+    required: false
+    default: ""
+  path:
+    description: "Repository path to scan for `mode: scan` (default: the checked-out workspace)."
+    required: false
+    default: "."
+  strict:
+    description: "With `mode: scan`, also scan `tests/` (`true` or `false`)."
+    required: false
+    default: "false"
+
+outputs:
+  status:
+    description: "`gate`: approved | declined | pending | unauthorized | error. `scan`: clean | findings | error."
+    value: ${{ steps.capstan.outputs.status }}
+  decision:
+    description: "`gate`: approve | decline | empty. Empty for `scan`."
+    value: ${{ steps.capstan.outputs.decision }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: capstan
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+        PYTHONSAFEPATH: "1"
+        CAPSTAN_MODE: ${{ inputs.mode }}
+        CAPSTAN_ISSUE: ${{ inputs.issue }}
+        CAPSTAN_REPO: ${{ inputs.repo }}
+        CAPSTAN_OWNER: ${{ inputs.owner }}
+        CAPSTAN_PATH: ${{ inputs.path }}
+        CAPSTAN_STRICT: ${{ inputs.strict }}
+        CAPSTAN_DEFAULT_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -uo pipefail
+        mode="${CAPSTAN_MODE:-gate}"
+        out=""
+        errfile="$(mktemp)"
+        code=0
+        if [ "$mode" = "gate" ]; then
+          args=(gate --json)
+          if [ -n "${CAPSTAN_ISSUE:-}" ]; then args+=(--issue "$CAPSTAN_ISSUE"); fi
+          repo="${CAPSTAN_REPO:-$CAPSTAN_DEFAULT_REPO}"
+          if [ -n "$repo" ]; then args+=(--repo "$repo"); fi
+          if [ -n "${CAPSTAN_OWNER:-}" ]; then args+=(--owner "$CAPSTAN_OWNER"); fi
+          out="$(python3 -m capstan.cli "${args[@]}" 2>"$errfile")"
+          code=$?
+        elif [ "$mode" = "scan" ]; then
+          args=(secrets --scan --json --workspace "${CAPSTAN_PATH:-.}")
+          if [ "${CAPSTAN_STRICT:-false}" = "true" ]; then args+=(--strict); fi
+          out="$(python3 -m capstan.cli "${args[@]}" 2>"$errfile")"
+          code=$?
+        else
+          echo "capstan action: unknown mode '$mode' (expected gate or scan)" >&2
+          rm -f "$errfile"
+          echo "status=error" >> "$GITHUB_OUTPUT"
+          echo "decision=" >> "$GITHUB_OUTPUT"
+          exit 2
+        fi
+        if [ -s "$errfile" ]; then cat "$errfile" >&2; fi
+        rm -f "$errfile"
+        if [ -n "$out" ]; then printf '%s\n' "$out"; fi
+        CAPSTAN_OUT="$out" python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import json, os
+        mode = os.environ.get("CAPSTAN_MODE", "")
+        raw = os.environ.get("CAPSTAN_OUT", "")
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            data = {}
+        if mode == "gate":
+            status = data.get("status") or "error"
+            decision = data.get("decision") or ""
+        elif "scan" in data:
+            status = "clean" if not data["scan"] else "findings"
+            decision = ""
+        else:
+            status = "error"
+            decision = ""
+        print(f"status={status}")
+        print(f"decision={decision}")
+        PY
+        exit "$code"

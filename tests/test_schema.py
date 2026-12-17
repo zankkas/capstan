@@ -26,6 +26,15 @@ class Defaults(unittest.TestCase):
         with self.assertRaises(schema.SchemaError):
             schema.load("/nonexistent/capstan.toml")
 
+    def test_no_file_has_no_workspace_root(self):
+        with tempfile.TemporaryDirectory() as empty:
+            cwd = os.getcwd()
+            try:
+                os.chdir(empty)
+                self.assertIsNone(schema.resolve_workspace())
+            finally:
+                os.chdir(cwd)
+
 
 class Parsing(unittest.TestCase):
     def test_full_mapping(self):
@@ -48,8 +57,13 @@ class Parsing(unittest.TestCase):
 
 class Rejections(unittest.TestCase):
     def test_empty_file_is_rejected(self):
-        with self.assertRaisesRegex(schema.SchemaError, "no \\[tracker\\], \\[secrets\\] or \\[loop\\] table"):
+        with self.assertRaisesRegex(schema.SchemaError, "no \\[tracker\\] or \\[secrets\\] table"):
             schema.parse({})
+
+    def test_the_retired_loop_table_is_rejected_not_ignored(self):
+        """A v1 `[loop]` table must not look like configuration that still works."""
+        with self.assertRaisesRegex(schema.SchemaError, "unknown table.*loop"):
+            schema.parse({"loop": {"workspace": "."}})
 
     def test_a_secrets_only_file_is_valid(self):
         """Secrets can be installed before a board exists."""
@@ -81,77 +95,43 @@ class Rejections(unittest.TestCase):
         with self.assertRaisesRegex(schema.SchemaError, "integer"):
             parse({"number": "1"})
 
-
-class Loop(unittest.TestCase):
-    """The glue's parameters are validated where every other parameter is."""
-
-    def test_defaults_are_usable(self):
-        spec = schema.parse({"loop": {}})
-        self.assertEqual(spec.loop.judge, "rules")
-        self.assertEqual(spec.loop.repos, ())
-        self.assertGreater(spec.loop.budget, 0)
-
-    def test_the_four_parameters_are_read(self):
-        spec = schema.parse({"loop": {"workspace": "~/w", "repos": ["me/repo"],
-                                      "schedule": "every 5 minutes", "budget": 0.25}})
-        self.assertEqual((spec.loop.workspace, spec.loop.repos, spec.loop.schedule,
-                          spec.loop.budget), ("~/w", ("me/repo",), "every 5 minutes", 0.25))
-
-    def test_an_unknown_key_is_named(self):
-        with self.assertRaisesRegex(schema.SchemaError, "unknown key.*loop"):
-            schema.parse({"loop": {"repo": ["me/repo"]}})
-
-    def test_a_repo_must_be_owner_name(self):
-        with self.assertRaisesRegex(schema.SchemaError, "owner/name"):
-            schema.parse({"loop": {"repos": ["example"]}})
-
-    def test_an_unknown_judge_is_named(self):
-        with self.assertRaisesRegex(schema.SchemaError, "judge must be one of"):
-            schema.parse({"loop": {"judge": "vibes"}})
-
-    def test_external_needs_a_url_and_a_url_needs_external(self):
-        with self.assertRaisesRegex(schema.SchemaError, "needs a judge_url"):
-            schema.parse({"loop": {"judge": "external"}})
-        with self.assertRaisesRegex(schema.SchemaError, "only used when judge"):
-            schema.parse({"loop": {"judge": "rules", "judge_url": "https://x"}})
-
-    def test_the_engine_must_be_a_url(self):
-        with self.assertRaisesRegex(schema.SchemaError, "engine must be a URL"):
-            schema.parse({"loop": {"engine": "localhost:4780"}})
-
-    def test_the_model_names_its_provider(self):
-        spec = schema.parse({"loop": {"model": "openrouter/z-ai/glm-5.3-flash"}})
-        self.assertEqual(spec.loop.model, "openrouter/z-ai/glm-5.3-flash")
-
-    def test_an_unknown_model_provider_is_refused(self):
-        with self.assertRaisesRegex(schema.SchemaError, "not a provider"):
-            schema.parse({"loop": {"model": "nope/model"}})
-
-    def test_a_model_without_a_name_is_refused(self):
-        with self.assertRaisesRegex(schema.SchemaError, "names no model"):
-            schema.parse({"loop": {"model": "faux/"}})
-
-    def test_a_negative_budget_is_refused(self):
-        with self.assertRaisesRegex(schema.SchemaError, "budget must be a number"):
-            schema.parse({"loop": {"budget": -1}})
+    def test_newline_in_text_is_refused(self):
+        with self.assertRaisesRegex(schema.SchemaError, "single line"):
+            parse({"field": "Status\nExecStart=/bin/sh"})
 
     def test_malformed_toml_raises_schema_error(self):
         with tempfile.TemporaryDirectory() as directory:
             bad = Path(directory) / "capstan.toml"
-            bad.write_text("[loop\n")
+            bad.write_text("[tracker\n")
             with self.assertRaisesRegex(schema.SchemaError, "invalid TOML"):
                 schema.load(bad)
-
-    def test_newline_in_text_is_refused(self):
-        with self.assertRaisesRegex(schema.SchemaError, "single line"):
-            schema.parse({"loop": {"workspace": "/tmp\nExecStart=/bin/sh"}})
 
     def test_resolve_workspace_uses_config_parent(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg = Path(directory) / "capstan.toml"
-            cfg.write_text('[loop]\nworkspace = "."\n')
-            spec = schema.load(cfg)
-            self.assertEqual(schema.resolve_workspace(spec, cfg), Path(directory).resolve())
+            cfg.write_text('[secrets]\ntier = 0\n')
+            self.assertEqual(schema.resolve_workspace(cfg), Path(directory).resolve())
+
+    def test_resolve_workspace_uses_local_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "capstan.toml"
+            cfg.write_text('[secrets]\ntier = 0\n')
+            cwd = os.getcwd()
+            try:
+                os.chdir(directory)
+                self.assertEqual(schema.resolve_workspace(), Path(directory).resolve())
+            finally:
+                os.chdir(cwd)
+
+
+class ExampleConfig(unittest.TestCase):
+    def test_the_shipped_example_loads_under_the_v2_schema(self):
+        example = Path(__file__).resolve().parent.parent / "examples" / "capstan.toml"
+        spec = schema.load(example)
+        self.assertEqual(spec.owner, "<owner>")
+        self.assertEqual(spec.number, 1)
+        self.assertEqual(spec.option_names(), ["Ready", "In progress", "Done"])
+        self.assertEqual(spec.provider_name, "sops-age")
 
 
 class SecretsProviders(unittest.TestCase):

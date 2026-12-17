@@ -1,6 +1,6 @@
-"""The tracker contract: the board only mirrors the engine when its schema exists.
+"""The tracker contract: a board needs its schema before agent runs can rely on it.
 
-A missing field does not fail loudly — the sync writes nothing and looks calm.
+A missing field does not fail loudly — a sync writes nothing and looks calm.
 That is why this is a gate and not a suggestion.
 
 Checking and planning are pure functions of a project snapshot, so the whole
@@ -38,7 +38,7 @@ def check_project(project: dict, spec: Schema | None = None) -> list[str]:
 
     field = fields.get(spec.field_name)
     if field is None:
-        findings.append(f"project has no '{spec.field_name}' field; board sync cannot set state")
+        findings.append(f"project has no '{spec.field_name}' field; there is nowhere to record run state")
     elif field.get("type") != "single_select":
         findings.append(f"'{spec.field_name}' is {field.get('type')}, not single-select")
     else:
@@ -50,7 +50,7 @@ def check_project(project: dict, spec: Schema | None = None) -> list[str]:
 
     labels = project.get("labels")
     if labels is not None and spec.label not in set(labels):
-        findings.append(f"label '{spec.label}' is missing; run mirrors cannot be told from roadmap issues")
+        findings.append(f"label '{spec.label}' is missing; agent-run issues cannot be told from roadmap issues")
 
     return findings
 

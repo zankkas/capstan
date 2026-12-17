@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "capstan"
-version = "0.1.0"
-description = "Run coding agents in the background with isolated secrets, a human approval gate, and a one-command kill switch."
+version = "2.0.0"
+description = "Runner-agnostic safety and ops layer for AI coding agents: preflight, isolated secrets, tracker schema checks, and a GitHub-native human gate."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -21,5 +21,6 @@ capstan = "capstan.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["capstan"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"engine/series" = "capstan/_series"
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

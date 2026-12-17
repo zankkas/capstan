@@ -1,4 +1,4 @@
-"""GitHub reads and writes the installer needs. `gh` owns the credential, never this code.
+"""GitHub reads and writes capstan needs. `gh` owns the credential, never this code.
 
 Reads are what the checks run on. Writes exist only as the execution half of a
 plan `tracker.plan` produced — nothing here invents a change.
@@ -175,6 +175,7 @@ def execute(project: dict, step, repo: str) -> None:
 
 
 # --- reads the glue runs on -------------------------------------------------
+# --- reads the gate runs on -------------------------------------------------
 
 
 def read_json(args: list[str]):
@@ -183,65 +184,11 @@ def read_json(args: list[str]):
     return json.loads(raw) if raw.strip() else None
 
 
-def pr_for_branch(repo: str, branch: str) -> int | None:
-    rows = read_json(["pr", "list", "--repo", repo, "--head", branch, "--state", "open",
-                      "--json", "number", "--limit", "1"]) or []
-    return int(rows[0]["number"]) if rows else None
-
-
-# --- writes the board mirror needs ------------------------------------------
-
-
-def issue_create(repo: str, title: str, body: str, label: str) -> str:
-    """Create a mirror issue and return its URL. The label is what keeps it out of the roadmap."""
-    output = _gh(["issue", "create", "--repo", repo, "--title", title,
-                  "--body", body, "--label", label])
-    for line in reversed(output.strip().splitlines()):
-        if line.startswith("http"):
-            return line.strip()
-    raise GitHubError(f"gh issue create printed no URL: {output.strip()[:200]}")
-
-
-def issue_edit(repo: str, number: int, body: str) -> None:
-    _gh(["issue", "edit", str(number), "--repo", repo, "--body", body])
-
-
-def issue_close(repo: str, number: int) -> None:
-    _gh(["issue", "close", str(number), "--repo", repo, "--reason", "completed"])
-
-
 def issue_comments(repo: str, number: int) -> list[dict]:
     """The comments on one issue, oldest first, as `gh` returns them.
 
-    Read for one purpose: a decision on a run that is parked at an approval gate.
-    Nothing else on an issue is read back into the loop.
+    Read for one purpose: the human gate's `/approve` or `/decline` decision.
+    Nothing else on an issue is read back into capstan.
     """
     found = read_json(["issue", "view", str(number), "--repo", repo, "--json", "comments"]) or {}
     return [comment for comment in found.get("comments") or [] if isinstance(comment, dict)]
-
-
-ITEM_STATUS = """
-mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
-  updateProjectV2ItemFieldValue(input: {
-    projectId: $projectId, itemId: $itemId, fieldId: $fieldId,
-    value: { singleSelectOptionId: $optionId }
-  }) {
-    projectV2Item { id }
-  }
-}
-"""
-
-
-def item_add(owner: str, number: int, url: str) -> str:
-    """Add an existing issue to the project; returns the project item's id."""
-    found = read_json(["project", "item-add", str(number), "--owner", owner,
-                       "--url", url, "--format", "json"]) or {}
-    item = found.get("id")
-    if not item:
-        raise GitHubError(f"could not add {url} to {owner}/#{number}")
-    return item
-
-
-def item_status(project_id: str, item_id: str, field_id: str, option_id: str) -> None:
-    _graphql(ITEM_STATUS, {"projectId": project_id, "itemId": item_id,
-                           "fieldId": field_id, "optionId": option_id})

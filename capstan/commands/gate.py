@@ -1,21 +1,102 @@
-"""`capstan gate` — what is parked, and the decision, without leaving the terminal.
+"""`capstan gate` — a GitHub-native human gate, with no daemon to keep alive.
 
-The engine owns the gate and the mirror issue carries the question; this command
-is the third way to answer it, for the person who is already in a shell. A
-decision is a write, so it needs `--commit` like every other write, and a run that
-is not parked is refused rather than guessed at.
+A comment on the issue is the whole state machine: `/approve` or `/decline` at
+the start of a line, written by the authorized owner (default: the repository
+owner). The latest decision from that login wins. Any other comment stays a
+comment: it cannot approve, and it cannot override an owner who already decided.
+Exit 0 means approved and nothing else.
+
+The command only reads. It never posts a comment, so it can be called from a
+workflow or a terminal without granting itself write access to the issue.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from datetime import datetime
-from pathlib import Path
+from dataclasses import dataclass
 
-from .. import loop, schema, secrets
+from .. import github, schema
 
 OK, DRIFT, USAGE = 0, 1, 2
+
+DECISION_PATTERN = re.compile(r"^\s*/(approve|decline)(?:\s|$)", re.IGNORECASE)
+
+APPROVED, DECLINED = "approved", "declined"
+PENDING, UNAUTHORIZED, ERROR = "pending", "unauthorized", "error"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str
+    decision: str | None
+    author: str | None
+    comment: dict | None
+
+    def as_json(self, issue: int, repo: str, owner: str, error: str | None = None) -> dict:
+        payload = {
+            "issue": issue,
+            "repo": repo,
+            "owner": owner,
+            "status": self.status,
+            "decision": self.decision or "",
+            "author": self.author,
+            "url": (self.comment or {}).get("url"),
+            "decided_at": (self.comment or {}).get("createdAt"),
+        }
+        if error is not None:
+            payload["error"] = error
+        return payload
+
+
+def _login(comment: dict) -> str:
+    author = comment.get("author")
+    if isinstance(author, dict):
+        author = author.get("login")
+    return author.strip() if isinstance(author, str) else ""
+
+
+def _decision(comment: dict) -> str | None:
+    body = comment.get("body")
+    if not isinstance(body, str):
+        return None
+    for line in body.splitlines():
+        found = DECISION_PATTERN.match(line)
+        if found:
+            return found.group(1).lower()
+    return None
+
+
+def _ordered(comments: list[dict]) -> list[dict]:
+    """Oldest first by createdAt; preserve gh's order when timestamps are absent."""
+    indexed = list(enumerate(comments))
+    ordered = sorted(indexed, key=lambda pair: (str(pair[1].get("createdAt") or ""), pair[0]))
+    return [comment for _, comment in ordered]
+
+
+def evaluate(comments: list[dict], owner: str) -> Outcome:
+    """The latest decision from the authorized owner, or pending / unauthorized."""
+    authorized = owner.strip().lstrip("@").casefold()
+    decisions = [(comment, decision) for comment in _ordered(comments)
+                 if (decision := _decision(comment))]
+    mine = [(comment, decision) for comment, decision in decisions
+            if _login(comment).casefold() == authorized]
+    if mine:
+        comment, decision = mine[-1]
+        status = APPROVED if decision == "approve" else DECLINED
+        return Outcome(status, decision, _login(comment) or None, comment)
+    if decisions:
+        comment, decision = decisions[-1]
+        return Outcome(UNAUTHORIZED, decision, _login(comment) or None, comment)
+    return Outcome(PENDING, None, None, None)
+
+
+def _repo_parts(repo: str) -> tuple[str, str] | None:
+    parts = repo.split("/")
+    if len(parts) != 2 or not all(part.strip() for part in parts):
+        return None
+    return parts[0], parts[1]
 
 
 def run(args: argparse.Namespace) -> int:
@@ -25,69 +106,51 @@ def run(args: argparse.Namespace) -> int:
         print(f"gate: {error}", file=sys.stderr)
         return USAGE
 
-    if args.approve is not None and args.decline is not None:
-        print("gate: --approve and --decline are different decisions", file=sys.stderr)
+    repo = args.repo or spec.repo
+    if not repo:
+        print("gate: no repository — pass --repo owner/repo or set it under [tracker] "
+              "in capstan.toml", file=sys.stderr)
+        return USAGE
+    parts = _repo_parts(repo)
+    if parts is None:
+        print(f"gate: repo must be owner/name, got {repo!r}", file=sys.stderr)
+        return USAGE
+    repo_owner, _ = parts
+    owner = (args.owner or repo_owner).strip().lstrip("@")
+    if not owner:
+        print("gate: --owner needs a GitHub login", file=sys.stderr)
         return USAGE
 
     try:
-        layer = secrets.build(spec, schema.resolve_workspace(spec, args.config))
-        client = loop.Engine(spec.loop.engine, spec.loop.session, layer.get(loop.ENGINE_TOKEN))
-    except secrets.SecretsError as error:
-        print(f"gate: {error}", file=sys.stderr)
+        comments = github.issue_comments(repo, args.issue)
+    except github.GitHubError as error:
+        failure = Outcome(ERROR, None, None, None)
+        if args.json:
+            print(json.dumps(failure.as_json(args.issue, repo, owner, error=str(error)), indent=1))
+        else:
+            print(f"gate: {error}", file=sys.stderr)
         return DRIFT
 
-    runs = client.runs()
-    if runs is None:
-        print(f"gate: the engine at {spec.loop.engine} did not return its runs", file=sys.stderr)
-        return DRIFT
-
-    state = loop.load_state(args.state_dir or spec.loop.state)
-    gates = loop.parked(state, runs)
-
-    if args.approve is None and args.decline is None:
-        return _list(gates, args)
-
-    task = args.approve if args.approve is not None else args.decline
-    approved = args.approve is not None
-    gate = next((item for item in gates if item.task == task), None)
-    if gate is None:
-        print(f"gate: run #{task} is not parked; run `capstan gate` to see what is",
-              file=sys.stderr)
-        return DRIFT
-
-    subject = f"run #{gate.task} ({gate.repo}#{gate.number} {gate.title})".strip()
-    word = "approve" if approved else "decline"
-    if not args.commit:
-        print(f"  planned: {word} {subject} — dry run, nothing sent; add --commit to decide")
-        return OK
-
-    status, body = client.approval(gate.task, approved)
-    if not 200 <= int(status) < 300:
-        print(f"gate: the engine refused the decision on {subject}: {status} {body}",
-              file=sys.stderr)
-        return DRIFT
-
-    state.setdefault("decided", {})[gate.key] = {
-        "task": gate.task, "approved": approved, "marker": "cli", "at": datetime.now().timestamp()}
-    loop.save_state(state, args.state_dir or spec.loop.state)
+    outcome = evaluate(comments, owner)
     if args.json:
-        print(json.dumps({"decided": {**gate.as_json(), "approved": approved}}, indent=1))
+        print(json.dumps(outcome.as_json(args.issue, repo, owner), indent=1))
     else:
-        print(f"  {word}d: {subject}")
-    return OK
+        print(_line(outcome, args.issue, repo, owner))
+    return OK if outcome.status == APPROVED else DRIFT
 
 
-def _list(gates: list[loop.Gate], args: argparse.Namespace) -> int:
-    if args.json:
-        print(json.dumps({"parked": [gate.as_json() for gate in gates]}, indent=1))
-        return OK
-    if not gates:
-        print("capstan gate — nothing is parked")
-        return OK
-    print(f"capstan gate — {len(gates)} run(s) parked")
-    for gate in gates:
-        mirror = f"mirror #{gate.mirror}" if gate.mirror else "no mirror"
-        print(f"    - run #{gate.task} {gate.repo}#{gate.number} {gate.title}"[:150])
-        print(f"      decide: comment /approve or /decline on {mirror}, "
-              f"or `capstan gate --approve {gate.task} --commit`")
-    return OK
+def _line(outcome: Outcome, issue: int, repo: str, owner: str) -> str:
+    subject = f"{repo}#{issue}"
+    if outcome.status == APPROVED:
+        return f"capstan gate — {subject} — approved by @{outcome.author} ({_url(outcome)})"
+    if outcome.status == DECLINED:
+        return f"capstan gate — {subject} — declined by @{outcome.author} ({_url(outcome)})"
+    if outcome.status == UNAUTHORIZED:
+        return (f"capstan gate — {subject} — unauthorized: latest /{outcome.decision} by "
+                f"@{outcome.author or 'unknown'}; only @{owner} may decide")
+    return f"capstan gate — {subject} — pending: no /approve or /decline from @{owner} yet"
+
+
+def _url(outcome: Outcome) -> str:
+    url = (outcome.comment or {}).get("url")
+    return url if isinstance(url, str) and url else "no comment URL"

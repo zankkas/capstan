@@ -1,12 +1,16 @@
-"""The board vocabulary: what the sync writes into, and what the board calls it.
+"""The board vocabulary: what the tracker writes into, and what the board calls it.
 
-The loop needs three states and one label. It does not need the board to agree to
-capstan's words. A board that already speaks its own language — `Ready` where
+The tracker checks three states and one label. It does not need the board to agree
+to capstan's words. A board that already speaks its own language — `Ready` where
 capstan says `todo`, `Doing` where it says `in progress` — declares the mapping
 in `capstan.toml` instead of being renamed.
 
 Renaming a live board is a migration with data in it. Declaring a mapping is a
 line in a file. That asymmetry is the whole reason this module exists.
+
+The file lives at the workspace root and has two tables: `[tracker]` and
+`[secrets]`. Anything else is refused rather than silently ignored — a stale
+`[loop]` table from capstan v1 must not look like configuration that still works.
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ STATE_ROLES = ("todo", "in_progress", "done")
 DEFAULT_FIELD = "Status"
 DEFAULT_LABEL = "run"
 DEFAULT_LABEL_COLOR = "EDEDED"
-DEFAULT_LABEL_DESCRIPTION = "Mirror of an agent run; not a roadmap issue."
+DEFAULT_LABEL_DESCRIPTION = "Marks an issue that tracks an agent run; not a roadmap item."
 
 DEFAULT_STATES = {"todo": "Todo", "in_progress": "In Progress", "done": "Done"}
 
@@ -34,12 +38,8 @@ STATE_DESCRIPTIONS = {
 
 TRACKER_KEYS = ("owner", "number", "repo", "field", "label", "states")
 SECRETS_KEYS = ("provider", "tier", "file", "key", "token_file", "project_id", "server_url")
-LOOP_KEYS = ("workspace", "repos", "schedule", "budget", "judge", "job",
-             "engine", "session", "model", "judge_url", "judge_model", "state",
-             "recipes")
-KNOWN_TABLES = ("tracker", "secrets", "loop")
+KNOWN_TABLES = ("tracker", "secrets")
 
-DEFAULT_LOOP_STATE = "~/.capstan/loop"
 DEFAULT_SECRETS_TIER = 1
 DEFAULT_SECRETS_PROVIDER = "sops-age"
 DEFAULT_SECRETS_FILE = "secrets.enc.yaml"
@@ -47,35 +47,10 @@ DEFAULT_KEY_FILE = "~/.capstan/age.key"
 DEFAULT_BWS_TOKEN_FILE = "~/.capstan/bws.token"
 
 SECRETS_PROVIDERS = ("sops-age", "env-file", "bitwarden")
-JUDGES = ("rules", "model", "external")
-PROVIDERS = ("openrouter", "opencode-go", "faux")
 
 
 class SchemaError(ValueError):
     """The mapping file says something the installer cannot honour."""
-
-
-@dataclass(frozen=True)
-class LoopConfig:
-    """What the glue may touch, how often, and at what cost.
-
-    `schedule` is stored, not obeyed here: slice 6's supervisor renders it into a
-    launchd plist or a systemd timer, and `loop --tick` is one pass of that clock.
-    """
-
-    workspace: str = "."
-    state: str = DEFAULT_LOOP_STATE
-    repos: tuple[str, ...] = ()
-    schedule: str = "every 15 minutes"
-    budget: float = 0.05
-    judge: str = "rules"
-    job: str = "release-check"
-    engine: str = "http://127.0.0.1:4780"
-    session: str = "capstan"
-    model: str | None = None
-    judge_url: str | None = None
-    judge_model: str = "openrouter/z-ai/glm-5.3-flash"
-    recipes: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,7 +68,6 @@ class Schema:
     bws_token_file: str = DEFAULT_BWS_TOKEN_FILE
     bws_project_id: str | None = None
     bws_server_url: str | None = None
-    loop: LoopConfig = dc_field(default_factory=LoopConfig)
 
     @property
     def provider_name(self) -> str:
@@ -116,6 +90,7 @@ class Schema:
 
 
 DEFAULT = Schema()
+
 
 def load(path: str | Path | None = None) -> Schema:
     """Read a mapping file, or the default vocabulary when there is none.
@@ -143,23 +118,32 @@ def load(path: str | Path | None = None) -> Schema:
     return DEFAULT
 
 
-def resolve_workspace(spec: Schema, config_path: str | Path | None = None) -> Path:
-    """Resolve `[loop] workspace` relative to the config file when relative."""
-    raw = Path(spec.loop.workspace).expanduser()
-    if raw.is_absolute():
-        return raw.resolve()
+def resolve_workspace(config_path: str | Path | None = None) -> Path | None:
+    """The directory that owns the resolved config file.
+
+    `capstan.toml` lives at the workspace root, so the workspace is the config's
+    parent directory. None means no config file was found, and the caller must
+    either have been given `--workspace` explicitly or refuse a write.
+    """
     if config_path is not None:
-        base = Path(config_path).expanduser().resolve().parent
-    elif Path(CONFIG_NAME).exists():
-        base = Path(CONFIG_NAME).resolve().parent
-    else:
-        base = Path.cwd()
-    return (base / raw).resolve()
+        path = Path(config_path).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = path.resolve()
+        return path.parent if path.exists() else None
+    candidate = Path(CONFIG_NAME)
+    return candidate.resolve().parent if candidate.exists() else None
 
 
 def parse(data: dict, source: str = CONFIG_NAME) -> Schema:
+    unknown_tables = [table for table in data if table not in KNOWN_TABLES]
+    if unknown_tables:
+        raise SchemaError(
+            f"{source}: unknown table(s): {', '.join(sorted(unknown_tables))}; "
+            f"known tables are {', '.join(KNOWN_TABLES)}"
+        )
     if not any(table in data for table in KNOWN_TABLES):
-        raise SchemaError(f"{source} has no [tracker], [secrets] or [loop] table")
+        raise SchemaError(f"{source} has no [tracker] or [secrets] table")
 
     tracker = data.get("tracker") or {}
     if not isinstance(tracker, dict):
@@ -187,14 +171,12 @@ def parse(data: dict, source: str = CONFIG_NAME) -> Schema:
     states = _states(tracker.get("states"), source)
     (secrets_provider, tier, secrets_file, key_file,
      bws_token_file, bws_project_id, bws_server_url) = _secrets(data.get("secrets"), source)
-    loop = _loop(data.get("loop"), source)
 
     return Schema(field_name=field_name, label=label, states=states,
                   owner=owner, number=number, repo=repo,
                   secrets_tier=tier, secrets_file=secrets_file, key_file=key_file,
                   secrets_provider=secrets_provider, bws_token_file=bws_token_file,
-                  bws_project_id=bws_project_id, bws_server_url=bws_server_url,
-                  loop=loop)
+                  bws_project_id=bws_project_id, bws_server_url=bws_server_url)
 
 
 def _text(table: dict, key: str, default: str, source: str) -> str:
@@ -216,7 +198,7 @@ def _states(raw: dict | None, source: str) -> dict[str, str]:
     if unknown:
         raise SchemaError(
             f"{source}: unknown state role(s): {', '.join(sorted(unknown))}; "
-            f"the loop knows {', '.join(STATE_ROLES)}"
+            f"the tracker knows {', '.join(STATE_ROLES)}"
         )
 
     states = {}
@@ -291,74 +273,3 @@ def _secrets(raw: dict | None, source: str) -> tuple[str, int, str, str, str, st
             raise SchemaError(f"{source}: server_url must be a URL, got {server_url!r}")
 
     return provider, tier, secrets_file, key_file, token_file, project_id, server_url
-
-
-def _loop(raw: dict | None, source: str) -> LoopConfig:
-    """The glue's parameters: where it looks, how often, and what it may spend."""
-    if raw is None:
-        return LoopConfig()
-    if not isinstance(raw, dict):
-        raise SchemaError(f"{source}: [loop] must be a table")
-
-    unknown = [key for key in raw if key not in LOOP_KEYS]
-    if unknown:
-        raise SchemaError(
-            f"{source}: unknown key(s) in [loop]: {', '.join(sorted(unknown))}; "
-            f"known keys are {', '.join(LOOP_KEYS)}"
-        )
-
-    workspace = _text(raw, "workspace", LoopConfig.workspace, source)
-    state = _text(raw, "state", LoopConfig.state, source)
-    schedule = _text(raw, "schedule", LoopConfig.schedule, source)
-    job = _text(raw, "job", LoopConfig.job, source)
-    engine = _text(raw, "engine", LoopConfig.engine, source)
-    session = _text(raw, "session", LoopConfig.session, source)
-    if not engine.startswith(("http://", "https://")):
-        raise SchemaError(f"{source}: engine must be a URL, got {engine!r}")
-
-    repos = raw.get("repos")
-    if repos is None:
-        repos = ()
-    elif not isinstance(repos, list) or not repos:
-        raise SchemaError(f"{source}: repos must be a non-empty list of owner/name strings")
-    else:
-        for repo in repos:
-            if not isinstance(repo, str) or repo.count("/") != 1 or "" in repo.split("/"):
-                raise SchemaError(f"{source}: every repo must be owner/name, got {repo!r}")
-        repos = tuple(repos)
-
-    budget = raw.get("budget", LoopConfig.budget)
-    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget < 0:
-        raise SchemaError(f"{source}: budget must be a number of US dollars, got {budget!r}")
-
-    judge = raw.get("judge", LoopConfig.judge)
-    if judge not in JUDGES:
-        raise SchemaError(f"{source}: judge must be one of {', '.join(JUDGES)}, got {judge!r}")
-
-    judge_url = raw.get("judge_url")
-    if judge == "external" and not judge_url:
-        raise SchemaError(f"{source}: judge = \"external\" needs a judge_url to POST to")
-    if judge != "external" and judge_url is not None:
-        raise SchemaError(f"{source}: judge_url is only used when judge = \"external\"")
-    if judge_url is not None and (not isinstance(judge_url, str) or not judge_url.strip()):
-        raise SchemaError(f"{source}: judge_url must be a URL, got {judge_url!r}")
-
-    judge_model = _text(raw, "judge_model", LoopConfig.judge_model, source)
-
-    model = raw.get("model")
-    if model is not None:
-        provider, _, model_id = str(model).partition("/")
-        if provider not in PROVIDERS:
-            raise SchemaError(f"{source}: model must be provider/model, and {provider!r} is not a "
-                              "provider capstan knows (openrouter, opencode-go, faux)")
-        if not model_id.strip():
-            raise SchemaError(f"{source}: model {model!r} names no model after the provider")
-
-    recipes = raw.get("recipes", False)
-    if not isinstance(recipes, bool):
-        raise SchemaError(f"{source}: recipes must be true or false, got {recipes!r}")
-
-    return LoopConfig(workspace=workspace, state=state, repos=repos, schedule=schedule,
-                      budget=float(budget), judge=judge, job=job, engine=engine.rstrip("/"),
-                      session=session, model=str(model).strip() if model else None,
-                      judge_url=judge_url, judge_model=judge_model, recipes=recipes)

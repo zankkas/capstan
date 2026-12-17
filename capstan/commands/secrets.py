@@ -1,7 +1,15 @@
-"""`capstan secrets` — is the layer ready, and can a value be read back?
+"""`capstan secrets` — is the layer ready, can a value be read back, and can a
+runner be handed exactly one credential?
 
 The command is a runner around `capstan.secrets`; the decisions live in that
-module and the single rule here is that a write requires `--commit`.
+module. Two rules live here:
+
+- **Workspace writes need an explicit workspace and `--commit`.** The workspace
+  is `--workspace DIR` or the root of the resolved `capstan.toml`. A write never
+  follows a path outside it, and without `--commit` nothing is written.
+- **`--exec` is the runner boundary.** It launches a child with a clean
+  environment containing only the secrets named by `--keys`, never the ambient
+  shell or a vault token.
 """
 from __future__ import annotations
 
@@ -20,6 +28,8 @@ from ..host import which
 
 OK, DRIFT, USAGE = 0, 1, 2
 
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 PACKAGE_COMMANDS = (
     ("brew", ("brew", "install"), True),
     ("apt-get", ("sudo", "apt-get", "install", "-y"), False),
@@ -31,7 +41,7 @@ def install_command(missing: list[str]) -> tuple[list[str], bool] | None:
     """The command for this host, and whether capstan may run it.
 
     Only a userland installer is run. apt and pacman need root, and an installer
-    that asks for a password on a scheduled host is a different class of promise.
+    that asks for a password on a shared host is a different class of promise.
     """
     for binary, argv, may_run in PACKAGE_COMMANDS:
         if which(binary):
@@ -39,36 +49,82 @@ def install_command(missing: list[str]) -> tuple[list[str], bool] | None:
     return None
 
 
+def _resolve_workspace(args: argparse.Namespace, *, require_explicit: bool) -> Path | None:
+    """`--workspace`, else the config root; pure reads may fall back to cwd.
+
+    A command that writes — or launches an agent that can (`--init`, `--set`,
+    `--exec`) — without an explicit workspace is how a file lands in the wrong
+    directory, so it is refused rather than guessed at. `--scan` and a plain
+    status read default to the current directory.
+    """
+    if args.workspace:
+        workspace = Path(args.workspace).expanduser().resolve()
+        if not workspace.is_dir():
+            print(f"secrets: workspace {workspace} does not exist or is not a directory",
+                  file=sys.stderr)
+            return None
+        return workspace
+    root = schema.resolve_workspace(args.config)
+    if root is not None:
+        return root
+    if require_explicit:
+        print("secrets: no workspace — pass --workspace DIR or run where capstan.toml lives",
+              file=sys.stderr)
+        return None
+    return Path.cwd().resolve()
+
+
+def _guard_target(workspace: Path, spec) -> Path | None:
+    """Refuse a configured secrets path that escapes the workspace."""
+    if spec.provider_name == secrets.PROVIDER_SOPS_AGE:
+        candidate = workspace / spec.secrets_file
+    else:
+        candidate = workspace / "secrets.env"
+    target = candidate.resolve()
+    if not target.is_relative_to(workspace.resolve()):
+        print(f"secrets: secrets file {spec.secrets_file!r} escapes workspace {workspace}",
+              file=sys.stderr)
+        return None
+    return target
+
+
 def run(args: argparse.Namespace) -> int:
+    if args.keys and not args.exec:
+        print("secrets: --keys is only used with --exec", file=sys.stderr)
+        return USAGE
+    if args.strict and not args.scan:
+        print("secrets: --strict is only used with --scan", file=sys.stderr)
+        return USAGE
+    if args.json and args.exec:
+        print("secrets: --json is not used with --exec; the child owns stdout", file=sys.stderr)
+        return USAGE
+
     try:
         spec = schema.load(args.config)
     except schema.SchemaError as error:
         print(f"secrets: {error}", file=sys.stderr)
         return USAGE
 
-    workspace = (
-        Path(args.workspace).expanduser().resolve()
-        if args.workspace
-        else schema.resolve_workspace(spec, args.config)
-    )
-    provider = spec.provider_name
-    if provider == secrets.PROVIDER_SOPS_AGE:
-        target = (workspace / spec.secrets_file).resolve()
-        if not target.is_relative_to(workspace.resolve()):
-            print(f"secrets: secrets file {spec.secrets_file!r} escapes workspace {workspace}",
-                  file=sys.stderr)
+    if args.install:
+        return _install(spec, args)
+
+    workspace = _resolve_workspace(args, require_explicit=bool(args.init or args.set or args.exec))
+    if workspace is None:
+        return USAGE
+    if spec.provider_name in (secrets.PROVIDER_SOPS_AGE, secrets.PROVIDER_ENV_FILE):
+        if _guard_target(workspace, spec) is None:
             return USAGE
     layer = secrets.build(spec, workspace)
 
     if args.scan:
         return _scan(workspace, args)
-    if args.install:
-        return _install(spec, args)
+    if args.exec:
+        return _exec(layer, workspace, args)
 
     findings = layer.adapter.readiness()
     if not args.json:
         # The absolute path, because the file is written where this command runs and
-        # the loop reads it from the workspace: two places a stranger cannot tell apart.
+        # the runner reads it from the workspace: two places a stranger cannot tell apart.
         print(f"capstan secrets — {layer.name} · {layer.file}", flush=True)
         print_findings(findings, name="secrets")
 
@@ -114,6 +170,43 @@ def _scan(workspace: Path, args: argparse.Namespace) -> int:
     return OK
 
 
+def _exec(layer: secrets.Secrets, workspace: Path, args: argparse.Namespace) -> int:
+    """Run a command in a clean child env holding only the named secrets."""
+    argv = list(args.exec_command or [])
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        print("secrets: --exec needs a command — "
+              "`capstan secrets --exec [--keys K1,K2] -- <command...>`", file=sys.stderr)
+        return USAGE
+
+    names = [name.strip() for name in (args.keys or "").split(",") if name.strip()]
+    keys: list[str] = []
+    for name in names:
+        if not ENV_NAME.match(name):
+            print(f"secrets: {name!r} is not a valid environment variable name", file=sys.stderr)
+            return USAGE
+        if name not in keys:
+            keys.append(name)
+
+    if keys:
+        findings = layer.adapter.readiness()
+        if findings:
+            print_findings(findings, name="secrets")
+            return DRIFT
+        try:
+            for name in keys:
+                layer.get(name)  # fail before spawning if any named secret is missing
+        except secrets.SecretsError as error:
+            print(f"secrets: {error}", file=sys.stderr)
+            return DRIFT
+
+    env = {name: name for name in keys}
+    completed = layer.exec(argv, env=env, cwd=workspace, capture=False)
+    code = completed.returncode
+    return code if code >= 0 else 1
+
+
 def _install(spec, args: argparse.Namespace) -> int:
     if spec.provider_name == secrets.PROVIDER_BITWARDEN:
         if secrets.find_bws():
@@ -138,7 +231,8 @@ def _install(spec, args: argparse.Namespace) -> int:
     command = install_command(missing)
     if command is None:
         print(f"  install: no package manager capstan recognises; install {', '.join(missing)} "
-              "with whatever this host uses", file=sys.stderr)
+              "with whatever this host uses, or choose provider = \"env-file\" (tier 0) in "
+              "capstan.toml", file=sys.stderr)
         return DRIFT
 
     argv, may_run = command
@@ -212,17 +306,18 @@ def _init(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespac
             return DRIFT
 
     key_file = Path(spec.key_file).expanduser()
+    target = _guard_target(workspace, spec)
+    if target is None:
+        return USAGE
     steps = []
     if tier_one and not key_file.exists():
         steps.append(f"create age identity at {key_file} (0600)")
     if tier_one:
         if not (workspace / secrets.SOPS_CONFIG).exists():
             steps.append(f"write {secrets.SOPS_CONFIG} for that identity")
-        target = workspace / spec.secrets_file
         if not target.exists():
             steps.append(f"create empty {target.name}")
     else:
-        target = workspace / "secrets.env"
         if not target.exists():
             steps.append(f"create {target.name} at 0600")
 
@@ -252,7 +347,6 @@ def _init(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespac
             recipient = secrets.recipient_of(key_file)
 
         config = workspace / secrets.SOPS_CONFIG
-        target = (workspace / spec.secrets_file).resolve()
         rel_target = target.relative_to(workspace.resolve()).as_posix()
         if not config.exists():
             config.write_text(
@@ -268,7 +362,6 @@ def _init(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespac
             target.chmod(0o644)
             print(f"    created: {target.name} (encrypted, committable)")
     else:
-        target = workspace / "secrets.env"
         if not target.exists():
             target.write_text("# plaintext at 0600 — tier 1 is sops + age\n")
             target.chmod(0o600)
@@ -306,11 +399,13 @@ def _set(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespace
         print("secrets: empty value, nothing stored", file=sys.stderr)
         return USAGE
 
+    target = _guard_target(workspace, spec)
+    if target is None:
+        return USAGE
     if spec.provider_name == secrets.PROVIDER_ENV_FILE:
         if any(bad in value for bad in ("\n", "\r", "\x00")):
             print("secrets: tier 0 secrets.env cannot store multiline values", file=sys.stderr)
             return USAGE
-        target = workspace / "secrets.env"
         lines = [line for line in target.read_text().splitlines() if not line.startswith(f"{args.set}=")]
         lines.append(f"{args.set}={value}")
         temporary = target.with_suffix(".env.tmp")
@@ -321,7 +416,6 @@ def _set(layer: secrets.Secrets, spec, workspace: Path, args: argparse.Namespace
         temporary.replace(target)
     else:
         key_file = Path(spec.key_file).expanduser()
-        target = (workspace / spec.secrets_file).resolve()
         rel_target = target.relative_to(workspace.resolve()).as_posix()
         values = secrets.decrypt(target, key_file)
         values[args.set] = value
