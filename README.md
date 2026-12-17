@@ -35,7 +35,7 @@ No daemon. No scheduler. Zero dependencies.
 
 <br /><br />
 
-[Install](#two-minute-quickstart) · [Agent Plugins](#agent-plugins) · [The problem](#the-problem) · [Commands](#the-four-commands) · [GitHub Actions](#use-in-github-actions) · [Reference](#go-deeper) · [Plim](https://github.com/zankkas/plim)
+[Install](#install-in-two-clicks) · [What it stops](#what-capstan-stops) · [Guardrails](#the-four-guardrails) · [GitHub Actions](#use-in-github-actions) · [Reference](#go-deeper) · [Plim](https://github.com/zankkas/plim)
 
 </div>
 
@@ -43,27 +43,18 @@ No daemon. No scheduler. Zero dependencies.
 
 Capstan wraps whatever coding agent or pipeline runner you already use: Claude Code, Codex, OpenCode, Machinist, or GitHub Actions. It does not run agents itself. It puts deterministic checks and a human approval gate around the runner you already trust.
 
-## The problem
+## Install in two clicks
 
-Handing a repository to an autonomous agent usually breaks in four predictable ways:
+<p>
+  <a href="https://cursor.com/link/prompt?text=Install%20and%20run%20the%20Capstan%20skill%20from%20https%3A%2F%2Fgithub.com%2Fzankkas%2Fcapstan%20%E2%80%94%20capstan%2C%20set%20me%20up"><img src="https://img.shields.io/badge/Open%20in%20Cursor-2--Click%20Setup-18181B?style=for-the-badge&logo=cursor&logoColor=white" alt="Open in Cursor" /></a>
+  <a href="https://claude.ai/new?q=Read%20https%3A%2F%2Fgithub.com%2Fzankkas%2Fcapstan%2Fblob%2Fmain%2Fskills%2Fcapstan%2FSKILL.md%20and%20help%20me%20set%20up%20Capstan%20on%20my%20workspace"><img src="https://img.shields.io/badge/Open%20in%20Claude-Start%20Setup-D97757?style=for-the-badge&logo=anthropic&logoColor=white" alt="Open in Claude" /></a>
+  <a href="https://github.com/zankkas/capstan/releases/latest/download/capstan-skill.zip"><img src="https://img.shields.io/badge/Download%20Skill-.zip%20(Claude%20Desktop)-52525B?style=for-the-badge" alt="Download Skill .zip" /></a>
+</p>
 
-- **One mistake exposes every key on your laptop.** Most agents inherit your whole environment, so a single shell command can see every API key you have.
-- **Secrets end up copied into plain text.** Keys get pasted into config files, and nothing checks whether a secret was accidentally committed.
-- **Nothing stops the agent before an irreversible step.** It can open pull requests, merge, or publish without waiting for a real person, or accept approval from the wrong commenter.
-- **Setup breaks silently.** Missing tools, a renamed GitHub Project column, or a script running in the wrong folder only surface halfway through a run.
+*For Claude.ai / Claude Desktop: download `capstan-skill.zip` and upload it under **Settings → Capabilities → Skills**. Then say **"capstan, set me up"**.*
 
-Capstan puts a guardrail at each of those four points:
-
-- **Checks your machine first** (`preflight`): stops before a run if tools or credentials are missing.
-- **Locks down your keys** (`secrets`): stores keys in SOPS + age or Bitwarden, scans for leaks, and hands an agent *only* the one key that job needs.
-- **Previews board changes before touching anything** (`tracker`): verifies your GitHub Project columns and fields before automation connects, and previews any setup change before writing.
-- **Pauses for your approval on GitHub** (`gate`): reads an issue for your `/approve` comment and refuses to proceed without it.
-
-Zero dependencies, four commands, no daemon, no scheduler.
-
-## Agent Plugins
-
-Install the `capstan` skill directly into your coding agent:
+<details>
+<summary><strong>Or install via terminal or package manager (skills.sh, Claude Code, Codex, PyPI, Homebrew)</strong></summary>
 
 - **Universal (`skills.sh` — Claude Code, Codex, Cursor, Antigravity, OpenCode, Copilot):**
   ```sh
@@ -79,43 +70,36 @@ Install the `capstan` skill directly into your coding agent:
   codex plugin marketplace add zankkas/capstan
   codex plugin add capstan@capstan
   ```
-  Or inside Codex: `$skill-installer https://github.com/zankkas/capstan/tree/main/skills/capstan`
-- **Cursor (`.cursor-plugin`):**
-  Open the setup prompt directly in Cursor: [https://cursor.com/link/prompt?text=Install%20and%20run%20the%20Capstan%20skill%20from%20https%3A%2F%2Fgithub.com%2Fzankkas%2Fcapstan%20%E2%80%94%20capstan%2C%20set%20me%20up](https://cursor.com/link/prompt?text=Install%20and%20run%20the%20Capstan%20skill%20from%20https%3A%2F%2Fgithub.com%2Fzankkas%2Fcapstan%20%E2%80%94%20capstan%2C%20set%20me%20up)
+- **CLI via PyPI or Homebrew:**
+  ```sh
+  uvx --from capstan-ops capstan preflight
+  uv tool install capstan-ops
+  # pipx install capstan-ops
+  # brew install zankkas/tap/capstan
+  ```
 
-Then tell your agent **"capstan, set me up"**. It asks a few plain-language questions (workspace folder, runner, board, secrets backend), writes `capstan.toml` at your workspace root, previews every change before `--commit`, and verifies each step by reading it back.
+</details>
 
-## Two-minute quickstart
+## What Capstan stops
 
-Three ways in. Pick one.
+- **Leaked keys:** Agents normally inherit your whole shell environment. Capstan hands a runner *only* the one named key that job needs.
+- **Plaintext commits:** Secrets stay encrypted at rest, and `--scan` catches accidental key leaks before they land.
+- **Unapproved ships:** Irreversible steps pause until the authorized repository owner comments `/approve` on GitHub.
+- **Silent setup drift:** Missing tools or mismatched Project board columns fail closed before a run starts.
 
-**1. Agent Skill (guided Q&A):**
+## The four guardrails
 
-```sh
-npx skills add zankkas/capstan
-```
+| Command | What it does |
+|---|---|
+| `capstan preflight` | Fail-closed host checks for Python, git, `gh`, and a secrets backend. |
+| `capstan secrets` | Pluggable SOPS + age, Bitwarden (`bws`), or env-file storage, `--scan`, and `--exec`. |
+| `capstan tracker` | Dry-run-first GitHub Project schema verification and `--create --commit`. |
+| `capstan gate` | GitHub-native human gate over issue comments; exits 0 only on the owner's `/approve`. |
 
-**2. Zero-dependency CLI (PyPI or Homebrew):**
+Nothing changes without `--commit`. Without it, every command prints a plan and stops.
 
-```sh
-# Run without installing
-uvx --from capstan-ops capstan preflight
-
-# Or install on your PATH
-uv tool install capstan-ops
-# pipx install capstan-ops
-# brew install zankkas/tap/capstan
-```
-
-**3. GitHub Action:**
-
-```yaml
-- uses: zankkas/capstan@v2
-  with:
-    mode: scan
-```
-
-Or run the full path yourself from your workspace root:
+<details>
+<summary><strong>Full CLI walkthrough (step-by-step commands)</strong></summary>
 
 ```sh
 # 1. Check the host (exits 0 when clean, 1 on findings).
@@ -136,36 +120,20 @@ capstan tracker --config capstan.toml --create --commit
 capstan gate --issue 42
 ```
 
-Nothing changes without `--commit`. Without it, every command prints a plan and stops.
+</details>
 
-## The four commands
+<details>
+<summary><strong>How secrets isolation &amp; the human gate work</strong></summary>
 
-| Command | What it does |
-|---|---|
-| `capstan preflight` | Fail-closed host checks for Python, git, `gh`, and a secrets backend. |
-| `capstan secrets` | Pluggable SOPS + age, Bitwarden (`bws`), or env-file storage, `--scan`, and `--exec`. |
-| `capstan tracker` | Dry-run-first GitHub Project schema verification and `--create --commit`. |
-| `capstan gate` | GitHub-native human gate over issue comments; exits 0 only on the owner's `/approve`. |
+- **Secrets isolation:** `capstan secrets --workspace . --exec --keys OPENROUTER_API_KEY -- claude` launches the child process with a clean environment containing only `PATH`, `HOME`, `LANG`, and the exact keys you named. Ambient shell variables and vault tokens never enter the child process. (`--exec` provides environment isolation, not an OS sandbox; for untrusted code, run inside a container or VM.)
+- **The human gate:** An authorized owner decides by commenting `/approve` or `/decline` on an issue. `capstan gate --issue N` reads the comments via `gh`, ignores unauthorized commenters, and exits `0` only when the latest owner decision is `/approve`. An agent must never post `/approve` or `/decline` on your behalf.
 
-All flags, JSON schemas, `PATH` behavior, and `capstan.toml` options live in [`docs/reference.md`](docs/reference.md).
-
-## Secrets isolation
-
-Autonomous agents run shell commands, so a credential left in an exported environment variable is one `env` call away from being read. Capstan keeps secrets behind a pluggable backend (`sops-age` default, `bitwarden` via `bws`, or explicit `env-file`) and prints only names and `sha256` digests on read-back.
-
-`capstan secrets --workspace . --exec --keys OPENROUTER_API_KEY -- claude` launches the child process with a clean environment containing only `PATH`, `HOME`, `LANG`, and the exact keys you named. Ambient shell variables and vault tokens never enter the child process.
-
-`--exec` provides environment isolation, not an OS sandbox. For untrusted code, run inside a container or VM.
-
-## The human gate
-
-The gate is GitHub comments plus one command. No daemon, no HTTP service.
-
-An authorized owner decides by commenting `/approve` or `/decline` on an issue. `capstan gate --issue N` reads the comments via `gh`, ignores unauthorized commenters, and exits `0` only when the latest owner decision is `/approve` (and `1` on pending, declined, unauthorized, or read errors).
-
-An agent must never post `/approve` or `/decline` on your behalf. The gate exists so a person decides.
+</details>
 
 ## Use in GitHub Actions
+
+<details>
+<summary><strong>Workflow YAML &amp; action outputs (<code>uses: zankkas/capstan@v2</code>)</strong></summary>
 
 The repository root is a composite action (`action.yml`) that runs `python3 -m capstan.cli` directly with zero extra dependencies.
 
@@ -197,9 +165,14 @@ jobs:
 
 For `mode: scan`, pass `mode: scan` (and optionally `path` or `strict: "true"`).
 
-## Why v2 retired the runtime
+</details>
+
+<details>
+<summary><strong>Why v2 retired the agent runtime</strong></summary>
 
 Capstan v1 shipped a local daemon and a six-patch fork of an agent runtime. A scored build-vs-buy bake-off proved that maintaining a forked runtime cost far more in patch tax and audit surface than pairing stock runners with standalone safety boundaries. See [`docs/ADR-0001-runner-agnostic-pivot.md`](docs/ADR-0001-runner-agnostic-pivot.md).
+
+</details>
 
 ## Go deeper
 

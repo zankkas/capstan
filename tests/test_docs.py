@@ -91,10 +91,17 @@ class DistributionAndAssets(unittest.TestCase):
             ".claude-plugin/marketplace.json",
             ".codex-plugin/plugin.json",
             ".cursor-plugin/plugin.json",
+            ".cursor-plugin/marketplace.json",
         ):
             path = ROOT / rel
             self.assertTrue(path.is_file(), rel)
-            json.loads(path.read_text())
+            data = json.loads(path.read_text())
+            if "skills" in data:
+                self.assertTrue((ROOT / data["skills"]).is_dir(), f"{rel}: missing {data['skills']}")
+            if "components" in data and "skills" in data["components"]:
+                self.assertTrue((ROOT / data["components"]["skills"]).is_dir(), f"{rel}: missing {data['components']['skills']}")
+            for plugin in data.get("plugins", []):
+                self.assertTrue((ROOT / plugin["source"]).is_dir(), f"{rel}: missing {plugin['source']}")
 
     def test_pypi_workflow_and_readme_assets_exist(self):
         self.assertTrue((ROOT / ".github" / "workflows" / "publish-pypi.yml").is_file())
