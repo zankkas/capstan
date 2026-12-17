@@ -1,4 +1,4 @@
-name: "Capstan"
+name: "Capstan Agent Guardrails"
 description: "Runner-agnostic safety checks for AI coding agents: a GitHub-native human gate or a secret scan."
 author: "zankkas"
 branding:

@@ -2,28 +2,28 @@
 
 You have been handed this repository. Someone wants a safety and ops layer around
 their coding-agent runner: host preflight, isolated secrets, board schema checks,
-and a human decision that lives in GitHub. They should answer a few plain-language
-questions and watch; they edit no files.
+and a human decision that lives in GitHub. Your job is to ask a few plain-language
+questions, write the files yourself, and read each layer back. They edit no files.
 
 **If you are the human reading this:** give your agent the repository and one
 sentence: *"clone this and follow SETUP.md"*. If your agent loads skills from a
 folder, install the skill with `npx skills add zankkas/capstan` and say *"capstan,
-set me up"*. They should not have to read this repository to get it. You read it;
-they ask the questions and verify each layer by reading it back.
+set me up"*. You should not have to read this repository to get it. Your agent
+asks the questions and verifies each layer by reading it back.
 
 The CLI is `bin/capstan` from a clone, an installed `capstan` (`uv tool install
 git+https://github.com/zankkas/capstan`), or an ephemeral `uvx --from
-git+https://github.com/zankkas/capstan capstan ...`; the commands below work the
-same either way. The skill that drives it is `skills/capstan/SKILL.md`; read that
-next, and follow it rather than this file. This file is the map: what each layer
-is, what a pass looks like, and what the messages mean when they are not a pass.
+git+https://github.com/zankkas/capstan capstan ...`. The commands below work the
+same either way. The skill that drives them is `skills/capstan/SKILL.md`; read that
+next and follow it over this file. This file is the map: what each layer is, what
+a pass looks like, and what a message means when it is not a pass.
 
 ## What "set up" means
 
 Capstan does not run agent jobs itself. "Set up" means the safety boundary is in
 place around the runner the human chose:
 
-- preflight passes on this host, with any advisory scope note read out loud;
+- preflight passes on this host, and any advisory scope note has been read out loud;
 - `capstan.toml` sits at the workspace root and parses under the v2 schema;
 - the board schema verifies, or was created and re-read as verified (when the
   human uses a GitHub Project board);
@@ -44,10 +44,10 @@ If any step needs the author of this repository, it is not set up.
 - A secrets backend: `sops` + `age` (or `bws` for Bitwarden Secrets Manager).
   `capstan secrets --install` installs or names the command for this host.
 - The runner the human already uses (Machinist, Claude Code, Codex, OpenCode, or a
-  CI job) is theirs to install and configure.
+  CI job). Installing and configuring it is theirs.
 
-Capstan v2 has **no Node/npm requirement** and needs nothing from the retired v1
-runtime. `capstan preflight` checks exactly four groups: `python`, `git`, `gh`, and
+Capstan v2 needs no Node or npm, and nothing from the retired v1 runtime.
+`capstan preflight` checks exactly four groups: `python`, `git`, `gh`, and
 `secrets`.
 
 ## Ask before you touch anything
@@ -90,18 +90,18 @@ $CAPSTAN <command> --workspace "$WS" ...     # secrets
 $CAPSTAN <command> --config "$CFG" ...       # tracker and gate
 ```
 
-`capstan.toml` lives **at the workspace root**, not in this clone. The workspace
-resolves from `--workspace DIR` first, else from the directory holding the resolved
-`capstan.toml` (`--config DIR/capstan.toml`, or `./capstan.toml` in the current
-directory). The commands that write, or launch a child that can (`--init`, `--set`,
-`--exec`), require that explicit workspace or config root and refuse when neither
-exists; pure reads (`--scan`, plain status) fall back to the current directory when
-neither is given. Any write path that would escape the workspace — for example
-`[secrets] file = "../escape.yaml"` — is refused with a usage error. There is no
-workspace key inside the config: the config's own directory is the workspace.
+`capstan.toml` lives **at the workspace root**, not in this clone. Capstan resolves
+the workspace from `--workspace DIR` first, then from the directory holding the
+resolved `capstan.toml` (`--config DIR/capstan.toml`, or `./capstan.toml` in the
+current directory). Commands that write or launch a child that can (`--init`,
+`--set`, `--exec`) require that explicit workspace or config root and refuse when
+neither exists. Pure reads (`--scan`, plain status) fall back to the current
+directory when neither is given. Any write path that would escape the workspace,
+such as `[secrets] file = "../escape.yaml"`, is refused with a usage error. There is
+no workspace key inside the config: the config's own directory is the workspace.
 
-`capstan.toml` accepts `[tracker]`, `[tracker.states]`, and `[secrets]` only. The
-retired v1 `[loop]` table is rejected as an unknown table; do not carry it over.
+`capstan.toml` accepts `[tracker]`, `[tracker.states]`, and `[secrets]` only. A
+stale v1 `[loop]` table is rejected as an unknown table; do not carry it over.
 
 **The grammar:** the verb says what the command would do, and `--commit` is the only
 thing that writes. It is valid only with `tracker --create`, `secrets --init`,
@@ -134,7 +134,7 @@ Fail-closed checks in four groups: `python` (>= 3.11), `git` (present and runnab
 or `bws` installed). Exit 0 when all groups are clean, 1 otherwise. Show the output
 verbatim; fix what a finding names and re-run before continuing.
 
-One advisory is not a failure: when the token lacks the `project` scope
+One advisory is not a failure. When the token lacks the `project` scope
 (`read:project` alone is enough to read a board, not to create fields), preflight
 prints
 
@@ -144,7 +144,7 @@ prints
 
 Creating the Project schema needs the `project` scope. Reading a Project board
 needs `read:project` (or `project`); the human gate, the secret scan, and label
-reads need only `repo`. Tell the human that note when it appears, and run
+reads need only `repo`. Tell the human about that note when it appears, and run
 `gh auth refresh -s project` before a committed tracker write if the plan needs it.
 
 ### 2. Workspace and config
@@ -172,7 +172,7 @@ provider = "sops-age"   # "sops-age" (default) | "bitwarden" | "env-file"
 ```
 
 A board that says `Ready` where capstan expects `Todo` is **mapped**, never renamed.
-Unknown keys or unknown tables are refused rather than silently ignored; a stale
+Unknown keys or unknown tables are refused rather than silently ignored. A stale
 `[loop]` table from v1 fails with `unknown table(s): loop; known tables are tracker,
 secrets`.
 
@@ -191,8 +191,8 @@ $CAPSTAN tracker --config "$CFG" --create --commit   # write, re-read, verify
 A pass is `tracker: ok` on a read-only check, `planned: nothing to do` on a board
 that already matches, or `verified: board now carries the schema` after a committed
 write. A board that already holds items refuses to be written until you repeat its
-title with `--confirm "<title>"` (project numbers are per-owner, and a wrong number
-writes into somebody's live board). Existing option IDs and order are preserved; a
+title with `--confirm "<title>"`. Project numbers are per-owner, and a wrong number
+writes into somebody's live board. Existing option IDs and order are preserved; a
 wrong-type field is reported as a manual step, never retyped. A field that says
 `In progress` where capstan expects `In Progress` is a mapping line, not a rename.
 
@@ -222,16 +222,16 @@ $CAPSTAN secrets --config "$CFG" --scan                 # high-confidence shapes
   creates `secrets.env` at `0600`.
 - `--set NAME [--commit]` reads the value from stdin or a no-echo prompt. For
   `bitwarden`, values are managed in the vault, so `--set` is refused.
-- The status command prints only names and `sha256:<12 hex>` digests, proof a value
-  is readable with no way back to it. For the human, list the names they must set
-  and let them pipe each value in; never type a value into a command line, a file,
+- The status command prints only names and `sha256:<12 hex>` digests: proof a value
+  is readable, with no way back to it. For the human, list the names they must set
+  and let them pipe each value in. Never type a value into a command line, a file,
   or a chat message.
 - `--scan [--strict]` fails on high-confidence secret shapes in tracked files
   (`tests/` is allowlisted unless `--strict`). The value is never printed.
 - On a host without `sops` or `bws`, explain what `tier = 0` (`provider =
-  "env-file"`) trades off — a plaintext `secrets.env` at `0600` — before using it,
-  and note that preflight keeps reporting the missing backend because `env-file` is
-  an explicit fallback, not a silent pass.
+  "env-file"`) trades off, a plaintext `secrets.env` at `0600`, before using it.
+  Note that preflight keeps reporting the missing backend because `env-file` is an
+  explicit fallback, not a silent pass.
 
 A pass is `verified: the secrets layer is ready`, every required credential listed
 with a `sha256:` digest, `--set` printing `verified: read back as sha256:...`, and
@@ -248,22 +248,22 @@ $CAPSTAN secrets --workspace "$WS" --exec --keys OPENROUTER_API_KEY -- claude
 ```
 
 What the child gets: a clean environment containing only `PATH`, `HOME`, `LANG`, and
-exactly the secrets named by `--keys`, as env vars of the same name. `PATH` is
-constructed, not inherited: package-manager dirs, `~/.local/bin` (where `uv tool`,
-Claude Code, and other userland runners tend to live), then system dirs. Ambient
-shell variables and vault tokens (`BWS_ACCESS_TOKEN`, `SOPS_AGE_KEY_FILE`) are
-never inherited. The child's working directory is the workspace, the child's exit
-code is propagated, and a missing named secret fails before the child starts. With
-`--keys` omitted, the child still gets a clean env with zero secrets. `--json` is
-not valid with `--exec` because the child owns stdout. Because the child can write,
-`--exec` needs an explicit workspace: `--workspace DIR`, or a resolved
-`capstan.toml` root; it does not guess the current directory.
+the secrets named by `--keys`, as env vars of the same name. `PATH` is constructed,
+not inherited: package-manager dirs, `~/.local/bin` (where `uv tool`, Claude Code,
+and other userland runners tend to live), then system dirs. Ambient shell variables
+and vault tokens (`BWS_ACCESS_TOKEN`, `SOPS_AGE_KEY_FILE`) are never inherited. The
+child's working directory is the workspace, its exit code is propagated, and a
+missing named secret fails before the child starts. With `--keys` omitted, the
+child still gets a clean env with zero secrets. `--json` is not valid with `--exec`
+because the child owns stdout. Because the child can write, `--exec` needs an
+explicit workspace: `--workspace DIR`, or a resolved `capstan.toml` root; it does
+not guess the current directory.
 
-A runner must be findable on that constructed `PATH`; if it is installed somewhere
+A runner must be findable on that constructed `PATH`. If it is installed somewhere
 else, name it by absolute path after `--`.
 
-Verify the environment without printing a secret value — for example, run this
-probe (substitute a real secret name) instead of `/usr/bin/env`:
+Verify the environment without printing a secret value. Run this probe (substitute a
+real secret name) instead of `/usr/bin/env`:
 
 ```sh
 $CAPSTAN secrets --workspace "$WS" --exec --keys OPENROUTER_API_KEY -- /bin/sh -c \
@@ -277,11 +277,10 @@ runner is the human's call; do not start a job they did not ask for.
 ### 6. Gate and optional action
 
 A decision is a comment line starting with `/approve` or `/decline`, followed by a
-space or the end of the line (case-insensitive; trailing text allowed), posted by
-the authorized owner on the issue. The owner
-defaults to the repository owner (the part before `/` in `owner/name`); `--owner
-LOGIN` names a different login, and `--repo owner/name` defaults to `[tracker] repo`
-in `capstan.toml`.
+space or the end of the line. Case does not matter, and trailing text after a space
+is allowed. Only the authorized owner counts. The owner defaults to the repository
+owner (the part before `/` in `owner/name`); `--owner LOGIN` names a different login,
+and `--repo owner/name` defaults to `[tracker] repo` in `capstan.toml`.
 
 ```sh
 $CAPSTAN gate --issue 42 --repo <owner/name>
@@ -292,7 +291,7 @@ The latest owner decision wins. An unauthorized comment never overrides an owner
 decision; an unauthorized decision with no owner decision is reported
 `unauthorized`. Exit `0` only when the latest owner decision is `/approve`; exit `1`
 for pending, declined, unauthorized, or a GitHub read error; exit `2` for usage
-errors. `capstan gate` only reads — it never posts a comment or approves anything.
+errors. `capstan gate` only reads. It never posts a comment or approves anything.
 
 Tell the human how to decide: comment `/approve` or `/decline` on the issue. They
 can check the current status from a terminal with `capstan gate --issue N`. If they
@@ -302,6 +301,9 @@ for checkout). Never post `/approve` or `/decline` yourself, not to test and not
 prove anything works.
 
 ## When it is not a pass
+
+Every message below names its own fix. Say what it means, fix the named thing, and
+re-run before continuing.
 
 | The message | What it means |
 |---|---|
@@ -352,8 +354,8 @@ prove anything works.
    expected absolute path.
 3. If a board is used: `tracker --create` was read out loud, then `--create
    --commit` printed `verified: board now carries the schema` (or the board was
-   already matching: `tracker: ok` on a read-only check, `planned: nothing to
-   do` on `--create`).
+   already matching: `tracker: ok` on a read-only check, `planned: nothing to do`
+   on `--create`).
 4. `secrets --init --commit` printed `verified: the secrets layer is ready`; each
    credential the runner needs appears by name with a `sha256:` digest; `secrets
    --scan` is clean.

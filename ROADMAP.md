@@ -28,7 +28,7 @@ is not on this roadmap. capstan v2 is the runner-agnostic safety and ops layer o
 ## Not claimed as done
 
 - **v2 tag and publication on GitHub.** The docs describe the repository's v2
-  surface (`uses: zankkas/capstan@v2`, version 2.0.0); no release, tag, or package
+  surface (`uses: zankkas/capstan@v2`, version 2.0.1); no release, tag, or package
   publication is claimed by this roadmap.
 - **Live end-to-end smoke against a real Project board and real issue comments.**
   The offline suite covers the logic with mocked `gh`. Before relying on a live

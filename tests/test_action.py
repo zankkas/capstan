@@ -70,6 +70,9 @@ class Structure(unittest.TestCase):
         self.assertIn("name:", self.text)
         self.assertIn("description:", self.text)
 
+    def test_name_avoids_the_marketplace_collision(self):
+        self.assertRegex(self.text, r'(?m)^name: "Capstan Agent Guardrails"$')
+
     def test_branding_is_shield_blue(self):
         branding = block(self.text, "branding")
         self.assertRegex(branding, r'icon:\s*"?shield"?')
