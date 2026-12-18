@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "capstan-ops"
-version = "2.0.2"
+version = "2.2.0"
 description = "Runner-agnostic safety and ops layer for AI coding agents: preflight, isolated secrets, tracker schema checks, and a GitHub-native human gate."
 readme = "README.md"
 license = "MIT"
