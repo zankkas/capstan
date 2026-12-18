@@ -6,7 +6,10 @@ import json
 import sys
 
 from . import github, preflight, schema, secrets, tracker
+from .commands import check as check_command
+from .commands import diff_guard as diff_guard_command
 from .commands import gate as gate_command
+from .commands import receipt as receipt_command
 from .commands import secrets as secrets_command
 from .commands.output import findings as print_findings
 from .host import RealHost
@@ -170,7 +173,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="capstan",
         description="Runner-agnostic safety and ops checks for AI coding agents: preflight, "
-                    "isolated secrets, tracker schema verification, and a GitHub-native human gate.",
+                    "isolated secrets, tracker schema verification, a GitHub-native human gate, "
+                    "and deterministic pre-merge guardrails.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -218,6 +222,68 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--config", help=f"mapping file (default: ./{schema.CONFIG_NAME})")
     gate.add_argument("--json", action="store_true")
     gate.set_defaults(func=gate_command.run)
+
+    invariants = sub.add_parser(
+        "check", help="fail-closed engineering invariants for the current diff ([check] rules)"
+    )
+    invariants.add_argument(
+        "--workspace",
+        help="workspace directory (default: the capstan.toml root, else the current one)",
+    )
+    invariants.add_argument("--config", help=f"mapping file (default: ./{schema.CONFIG_NAME})")
+    invariants.add_argument(
+        "--base", default="origin/main",
+        help="base ref to compare against (default: origin/main)",
+    )
+    invariants.add_argument("--json", action="store_true")
+    invariants.set_defaults(func=check_command.run)
+
+    guard = sub.add_parser(
+        "diff-guard",
+        help="pre-merge conflict detection and supply-chain/risk classification",
+    )
+    guard.add_argument(
+        "--workspace",
+        help="workspace directory (default: the capstan.toml root, else the current one)",
+    )
+    guard.add_argument("--config", help=f"mapping file (default: ./{schema.CONFIG_NAME})")
+    guard.add_argument(
+        "--base", default="origin/main",
+        help="base ref to compare against (default: origin/main)",
+    )
+    guard.add_argument(
+        "--issue", type=int,
+        help="read the owner gate decision for this issue; /approve clears a non-conflicting high risk",
+    )
+    guard.add_argument("--repo", help="owner/name of the repository (default: [tracker] repo)")
+    guard.add_argument("--owner", help="GitHub login allowed to decide (default: the repository owner)")
+    guard.add_argument("--json", action="store_true")
+    guard.set_defaults(func=diff_guard_command.run)
+
+    audit = sub.add_parser(
+        "receipt", help="emit a deterministic JSON audit receipt for the current commit"
+    )
+    audit.add_argument(
+        "--workspace",
+        help="workspace directory (default: the capstan.toml root, else the current one)",
+    )
+    audit.add_argument("--config", help=f"mapping file (default: ./{schema.CONFIG_NAME})")
+    audit.add_argument(
+        "--base", default="origin/main",
+        help="base ref to compare against (default: origin/main)",
+    )
+    audit.add_argument(
+        "--issue", type=int,
+        help="include the owner gate decision for this issue in checks.gate",
+    )
+    audit.add_argument("--repo", help="owner/name of the repository (default: [tracker] repo)")
+    audit.add_argument("--owner", help="GitHub login allowed to decide (default: the repository owner)")
+    audit.add_argument(
+        "--out", metavar="PATH",
+        help="write the receipt to PATH inside the workspace instead of stdout",
+    )
+    audit.add_argument("--json", action="store_true", help="emit JSON (receipt is always JSON)")
+    audit.set_defaults(func=receipt_command.run)
     return parser
 
 

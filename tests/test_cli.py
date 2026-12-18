@@ -70,11 +70,13 @@ def run(argv, snapshots):
 
 
 class Surface(unittest.TestCase):
-    def test_only_the_four_v2_commands_exist(self):
+    def test_the_seven_v2_commands_exist(self):
         parser = cli.build_parser()
         subparsers = next(action for action in parser._actions
                           if isinstance(action, argparse._SubParsersAction))
-        self.assertEqual(list(subparsers.choices), ["preflight", "tracker", "secrets", "gate"])
+        self.assertEqual(list(subparsers.choices),
+                         ["preflight", "tracker", "secrets", "gate",
+                          "check", "diff-guard", "receipt"])
 
     def test_retired_pi_durable_commands_are_gone(self):
         for command in ("engine", "loop", "supervisor", "stop"):

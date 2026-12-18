@@ -8,9 +8,10 @@ in `capstan.toml` instead of being renamed.
 Renaming a live board is a migration with data in it. Declaring a mapping is a
 line in a file. That asymmetry is the whole reason this module exists.
 
-The file lives at the workspace root and has two tables: `[tracker]` and
-`[secrets]`. Anything else is refused rather than silently ignored — a stale
-`[loop]` table from capstan v1 must not look like configuration that still works.
+The file lives at the workspace root and has three tables: `[tracker]`,
+`[secrets]` and `[check]`. Anything else is refused rather than silently
+ignored — a stale `[loop]` table from capstan v1 must not look like configuration
+that still works.
 """
 from __future__ import annotations
 
@@ -38,7 +39,29 @@ STATE_DESCRIPTIONS = {
 
 TRACKER_KEYS = ("owner", "number", "repo", "field", "label", "states")
 SECRETS_KEYS = ("provider", "tier", "file", "key", "token_file", "project_id", "server_url")
-KNOWN_TABLES = ("tracker", "secrets")
+CHECK_KEYS = (
+    "protected_paths",
+    "max_changed_lines",
+    "max_deleted_lines",
+    "required_commands",
+    "risky_paths",
+    "dependency_files",
+)
+KNOWN_TABLES = ("tracker", "secrets", "check")
+
+DEFAULT_RISKY_PATHS = (
+    ".github/workflows/**",
+    "**/auth/**",
+    "**/*secret*",
+    "capstan.toml",
+)
+DEFAULT_DEPENDENCY_FILES = (
+    "pyproject.toml",
+    "package.json",
+    "requirements*.txt",
+    "Cargo.toml",
+    "go.mod",
+)
 
 DEFAULT_SECRETS_TIER = 1
 DEFAULT_SECRETS_PROVIDER = "sops-age"
@@ -51,6 +74,18 @@ SECRETS_PROVIDERS = ("sops-age", "env-file", "bitwarden")
 
 class SchemaError(ValueError):
     """The mapping file says something the installer cannot honour."""
+
+
+@dataclass(frozen=True)
+class CheckConfig:
+    """Deterministic pre-merge guardrail rules, all optional."""
+
+    protected_paths: list[str] = dc_field(default_factory=list)
+    max_changed_lines: int = 0
+    max_deleted_lines: int = 0
+    required_commands: list[str] = dc_field(default_factory=list)
+    risky_paths: list[str] = dc_field(default_factory=lambda: list(DEFAULT_RISKY_PATHS))
+    dependency_files: list[str] = dc_field(default_factory=lambda: list(DEFAULT_DEPENDENCY_FILES))
 
 
 @dataclass(frozen=True)
@@ -68,6 +103,32 @@ class Schema:
     bws_token_file: str = DEFAULT_BWS_TOKEN_FILE
     bws_project_id: str | None = None
     bws_server_url: str | None = None
+    check: CheckConfig = dc_field(default_factory=CheckConfig)
+
+    # Flat aliases keep the [check] keys easy to read where a config is consumed.
+    @property
+    def protected_paths(self) -> list[str]:
+        return self.check.protected_paths
+
+    @property
+    def max_changed_lines(self) -> int:
+        return self.check.max_changed_lines
+
+    @property
+    def max_deleted_lines(self) -> int:
+        return self.check.max_deleted_lines
+
+    @property
+    def required_commands(self) -> list[str]:
+        return self.check.required_commands
+
+    @property
+    def risky_paths(self) -> list[str]:
+        return self.check.risky_paths
+
+    @property
+    def dependency_files(self) -> list[str]:
+        return self.check.dependency_files
 
     @property
     def provider_name(self) -> str:
@@ -143,7 +204,9 @@ def parse(data: dict, source: str = CONFIG_NAME) -> Schema:
             f"known tables are {', '.join(KNOWN_TABLES)}"
         )
     if not any(table in data for table in KNOWN_TABLES):
-        raise SchemaError(f"{source} has no [tracker] or [secrets] table")
+        raise SchemaError(
+            f"{source} has no [tracker] or [secrets] table and no [check] table"
+        )
 
     tracker = data.get("tracker") or {}
     if not isinstance(tracker, dict):
@@ -171,12 +234,14 @@ def parse(data: dict, source: str = CONFIG_NAME) -> Schema:
     states = _states(tracker.get("states"), source)
     (secrets_provider, tier, secrets_file, key_file,
      bws_token_file, bws_project_id, bws_server_url) = _secrets(data.get("secrets"), source)
+    check = _check(data.get("check"), source)
 
     return Schema(field_name=field_name, label=label, states=states,
                   owner=owner, number=number, repo=repo,
                   secrets_tier=tier, secrets_file=secrets_file, key_file=key_file,
                   secrets_provider=secrets_provider, bws_token_file=bws_token_file,
-                  bws_project_id=bws_project_id, bws_server_url=bws_server_url)
+                  bws_project_id=bws_project_id, bws_server_url=bws_server_url,
+                  check=check)
 
 
 def _text(table: dict, key: str, default: str, source: str) -> str:
@@ -273,3 +338,47 @@ def _secrets(raw: dict | None, source: str) -> tuple[str, int, str, str, str, st
             raise SchemaError(f"{source}: server_url must be a URL, got {server_url!r}")
 
     return provider, tier, secrets_file, key_file, token_file, project_id, server_url
+
+
+def _check(raw: dict | None, source: str) -> CheckConfig:
+    if raw is None:
+        return CheckConfig()
+    if not isinstance(raw, dict):
+        raise SchemaError(f"{source}: [check] must be a table")
+    unknown = [key for key in raw if key not in CHECK_KEYS]
+    if unknown:
+        raise SchemaError(
+            f"{source}: unknown key(s) in [check]: {', '.join(sorted(unknown))}; "
+            f"known keys are {', '.join(CHECK_KEYS)}"
+        )
+    return CheckConfig(
+        protected_paths=_strings(raw, "protected_paths", [], source),
+        max_changed_lines=_limit(raw, "max_changed_lines", source),
+        max_deleted_lines=_limit(raw, "max_deleted_lines", source),
+        required_commands=_strings(raw, "required_commands", [], source),
+        risky_paths=_strings(raw, "risky_paths", list(DEFAULT_RISKY_PATHS), source),
+        dependency_files=_strings(
+            raw, "dependency_files", list(DEFAULT_DEPENDENCY_FILES), source
+        ),
+    )
+
+
+def _strings(raw: dict, key: str, default: list[str], source: str) -> list[str]:
+    value = raw.get(key, default)
+    if not isinstance(value, list):
+        raise SchemaError(f"{source}: {key} must be a list of non-empty strings, got {value!r}")
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise SchemaError(f"{source}: {key} must be a list of non-empty strings")
+        if any(bad in item for bad in ("\n", "\r", "\x00")):
+            raise SchemaError(f"{source}: {key} must contain single-line strings")
+        cleaned.append(item.strip())
+    return cleaned
+
+
+def _limit(raw: dict, key: str, source: str) -> int:
+    value = raw.get(key, 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise SchemaError(f"{source}: {key} must be a non-negative integer, got {value!r}")
+    return value

@@ -8,7 +8,7 @@ commands. For the overview and quickstart, start with
 [`ADR-0001`](ADR-0001-runner-agnostic-pivot.md).
 
 capstan v2 is a runner-agnostic safety and ops layer: it does not execute agent
-runs, own a scheduler, or install a runner. It has four commands and zero
+runs, own a scheduler, or install a runner. It has seven commands and zero
 third-party Python dependencies.
 
 ## CLI surface and grammar
@@ -18,9 +18,12 @@ capstan preflight [--json]
 capstan secrets [--workspace DIR] [--config capstan.toml] [--init | --set NAME | --scan | --install | --exec --keys K1,K2] [--strict] [--commit] [--json] [-- CMD...]
 capstan tracker [--owner LOGIN] [--number N] [--repo OWNER/NAME] [--config capstan.toml] [--create] [--commit] [--confirm TITLE] [--json]
 capstan gate --issue N [--repo OWNER/NAME] [--owner LOGIN] [--config capstan.toml] [--json]
+capstan check [--workspace DIR] [--config capstan.toml] [--base REF] [--json]
+capstan diff-guard [--workspace DIR] [--config capstan.toml] [--base REF] [--issue N] [--repo OWNER/NAME] [--owner LOGIN] [--json]
+capstan receipt [--workspace DIR] [--config capstan.toml] [--base REF] [--issue N] [--repo OWNER/NAME] [--owner LOGIN] [--out PATH] [--json]
 ```
 
-Only these four commands exist. `--help` works on every command and subcommand.
+Only these seven commands exist. `--help` works on every command and subcommand.
 
 **Dry-run grammar.** `--commit` is the only thing that writes. Without it, every
 mutating subcommand prints a plan and changes nothing. `--commit` is valid only
@@ -42,13 +45,15 @@ With `--commit`, the command executes the plan, re-reads the target, and reports
 whether the live state matches. Running a committed write on a target that already
 matches does nothing and says so.
 
-**Exit codes.** `0` ok; `1` drift, findings, pending/declined/unauthorized gate, or
-a GitHub read error; `2` usage error (bad flags, bad config, missing workspace,
-malformed repo, missing required arguments, refused writes).
+**Exit codes.** `0` ok; `1` drift, findings, conflict/high-risk diff, pending/declined/
+unauthorized gate, or a GitHub read error; `2` usage error (bad flags, bad config,
+missing workspace, malformed repo, missing required arguments, refused writes, or
+an unresolvable git base).
 
-**JSON.** `--json` is accepted by `preflight`, `secrets`, `tracker`, and `gate`.
-`--json` is not valid with `secrets --exec` (the child owns stdout). Shapes are
-listed per command below.
+**JSON.** `--json` is accepted by `preflight`, `secrets`, `tracker`, `gate`, `check`,
+`diff-guard`, and `receipt`. `--json` is not valid with `secrets --exec` (the child
+owns stdout). Shapes are listed per command below. `receipt` always prints JSON;
+`--json` is accepted there as a compatibility no-op.
 
 ## preflight
 
@@ -601,6 +606,175 @@ include `gh is not installed; install it, then run \`gh auth login\``.
 The gate exists so a person decides; the command only reads. Wire its exit code
 (or the composite action below) into whatever step could publish or merge.
 
+## check
+
+```sh
+capstan check [--workspace DIR] [--config capstan.toml] [--base REF] [--json]
+```
+
+Fail-closed engineering invariants for the committed diff from the merge base with
+`--base` (default `origin/main`) to `HEAD`. It is deterministic and local: git reads
+plus the rules declared under `[check]`.
+
+**Coordinates and workspace.**
+
+- `--base` defaults to `origin/main` and must resolve to a commit; otherwise exit `2`.
+- `--workspace` wins; otherwise the resolved `capstan.toml` parent; otherwise the
+  current directory. With `--workspace` and no `--config`,
+  `<workspace>/capstan.toml` is loaded when present, else defaults apply.
+- `--config PATH` loads an explicit file (missing or invalid is exit `2`).
+- Diff scope is `git diff <merge-base> HEAD`: committed changes only; uncommitted and
+  untracked files are not part of the gate.
+
+**Rules evaluated** (all declared under `[check]`; findings accumulate):
+
+| Rule | Finding when |
+|---|---|
+| `protected_paths` | any touched path matches a pattern: `protected path touched: <path> (matches '<pattern>')` |
+| `max_changed_lines` | total `added + deleted` lines exceed the non-zero ceiling: `changed lines <n> exceed max_changed_lines <max>` |
+| `max_deleted_lines` | deleted lines exceed the non-zero ceiling: `deleted lines <n> exceed max_deleted_lines <max>` |
+| `required_commands` | a command exits non-zero (run with `sh -c` in the workspace): `required command failed (exit <code>): <command>` |
+
+`required_commands` are evaluated in config order in the workspace root. `0` disables
+a size ceiling. A config without `[check]` has no protected paths, no ceilings, and no
+required commands, so it passes any otherwise valid diff.
+
+**Path matching.** Patterns are repo-relative, case-sensitive globs: `*` and `?` stay
+within a path segment, `**` spans directories, `**/` matches zero or more leading
+directories, a trailing `/` means the directory's contents, and a pattern with no `/`
+matches a basename at any depth (`capstan.toml`, `requirements*.txt`).
+
+**Exit codes.** `0` no findings; `1` one or more findings; `2` bad config, unresolvable
+`--base`, bad workspace, or git error.
+
+**Human output** starts with
+`capstan check — <base> — <n> changed line(s), <m> deleted`, then findings or
+`check: ok`. **JSON shape** (`--json`):
+
+| Key | Type | Meaning |
+|---|---|---|
+| `base` | string | the base ref compared |
+| `merge_base` | string | merge-base commit ID |
+| `ok` | bool | true only when `findings` is empty |
+| `changed_lines` | integer | total added + deleted lines |
+| `added_lines` | integer | total added lines |
+| `deleted_lines` | integer | total deleted lines |
+| `files` | array | `{path, status, added_lines, deleted_lines, changed_lines}` |
+| `protected` | array | `{path, patterns}` for protected-path hits |
+| `commands` | array | `{command, exit_code, ok}` in config order |
+| `findings` | array of strings | exact human-readable findings |
+
+## diff-guard
+
+```sh
+capstan diff-guard [--workspace DIR] [--config capstan.toml] [--base REF] [--issue N] [--repo OWNER/NAME] [--owner LOGIN] [--json]
+```
+
+Zero-cost pre-merge conflict detection and supply-chain/risk classification against
+`--base` (default `origin/main`). It never pushes, checks out another branch, or calls
+an LLM.
+
+**Conflict detection.** It runs `git merge-tree --write-tree <base> HEAD` in the
+workspace. Exit `0` is mergeable, exit `1` is a conflict, and conflicted paths are
+extracted from merge-tree output. On git versions without `--write-tree`, it falls back
+to the legacy three-argument `git merge-tree <merge-base> <base> HEAD` and scans its
+conflict markers. The working tree is never touched.
+
+**Risk signals** are inspected over `merge-base(base, HEAD)..HEAD`:
+
+| Kind | Trigger |
+|---|---|
+| `risky_path` | a touched path matches a `[check] risky_paths` pattern (default: `.github/workflows/**`, `**/auth/**`, `**/*secret*`, `capstan.toml`) |
+| `dependency_added` | a dependency entry is added in a path matching `[check] dependency_files` (default: `pyproject.toml`, `package.json`, `requirements*.txt`, `Cargo.toml`, `go.mod`) |
+| `ci_permissions` | a `permissions:` block changes in a `.github/**/*.yml` or `.yaml` file (inline or nested, including job-level blocks) |
+
+`dependency_files` use built-in manifest parsers:
+`requirements*.txt` package names, `pyproject.toml` (`project.dependencies`,
+`project.optional-dependencies`, `build-system.requires`, Poetry dependencies and
+groups), `package.json` (`dependencies`, `devDependencies`, `peerDependencies`,
+`optionalDependencies`), `Cargo.toml` (dependency sections, workspace and target
+dependencies), and `go.mod` `require` entries. A version-only bump of an existing
+dependency name is not an addition. Unknown dependency files, and known manifests that
+cannot be parsed, fall back to flagging added non-empty, non-comment lines.
+
+**Classification and exit.** Signals are reported with exact files; conflicts outrank
+signals.
+
+| `risk` | Condition | Exit |
+|---|---|---|
+| `low` | no conflict and no signals | `0` |
+| `high` | at least one signal, no conflict; without clearance: `1`; an owner `/approve` via `--issue` clears it: `0` |
+| `conflict` | `merge-tree` reports a conflict; owner `/approve` never clears it | `1` |
+
+With `--issue N`, `--repo` defaults to `[tracker] repo` and `--owner` to the repository
+owner; the gate read is the same one `capstan gate` performs. A missing or malformed
+repo is exit `2`. A GitHub read error is recorded as gate status `error` and a high
+risk remains failing. On low risk, `--issue` records the gate result but does not
+change the zero exit. Human output reports each triggering file/signal and states
+`requires owner /approve` when a high risk is not cleared or a conflict is present.
+
+**JSON shape** (`--json`):
+
+| Key | Type | Meaning |
+|---|---|---|
+| `base` | string | the base ref compared |
+| `merge_base` | string | merge-base commit ID |
+| `risk` | string | `low`, `high`, or `conflict` |
+| `ok` | bool | true for `low`, or cleared non-conflicting `high`; false for unapproved high and all conflicts |
+| `conflicts` | array of strings | conflicted paths (empty when clean) |
+| `signals` | array | `{kind, file, detail}` |
+| `cleared_by_approval` | bool | owner `/approve` found for `--issue` |
+| `requires_owner_approve` | bool | high/conflict without clearance |
+| `findings` | array of strings | exact failure findings; empty when `ok` is true |
+| `gate` | object | present only with `--issue`: the gate JSON object (see `gate`), including `status`, `decision`, `author`, `url`, `decided_at`, and `error` on a read failure |
+
+## receipt
+
+```sh
+capstan receipt [--workspace DIR] [--config capstan.toml] [--base REF] [--issue N] [--repo OWNER/NAME] [--owner LOGIN] [--out PATH] [--json]
+```
+
+Emits one deterministic, structured JSON audit receipt for the current `HEAD`. It runs
+the same four checks (`preflight`, `secrets --scan` with the default `tests/` allowlist,
+`check`, `diff-guard`) and optionally records the owner gate decision.
+
+**Shape.**
+
+```json
+{
+ "schema_version": "1.0",
+ "commit_sha": "<git rev-parse HEAD>",
+ "generated_at": "2026-12-18T09:00:00Z",
+ "checks": {
+  "preflight": {"ok": true, "groups": {"python": [], "git": [], "gh": [], "secrets": []}, "findings": []},
+  "secrets_scan": {"ok": true, "findings": []},
+  "check": {"ok": true, "base": "origin/main", "findings": [], "...": "same shape as capstan check --json"},
+  "diff_guard": {"ok": true, "risk": "low", "findings": [], "...": "same shape as capstan diff-guard --json"}
+ },
+ "sha256": "<64 lowercase hex>"
+}
+```
+
+`checks.gate` is present only when `--issue N` is passed and repeats the gate JSON
+object (`status`, `decision`, `author`, `url`, `decided_at`, and `error` on a read
+failure). `generated_at` is UTC ISO 8601 to the second (`YYYY-MM-DDTHH:MM:SSZ`).
+
+**Digest.** `sha256` is the SHA-256 of the UTF-8 canonical JSON of the payload with
+the `sha256` member removed:
+`json.dumps(payload_without_sha256, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`.
+Key order and whitespace in the printed receipt do not change the digest.
+
+**Output and workspace guard.** Without `--out`, the pretty-printed JSON goes to
+stdout (and `--json` is a no-op). With `--out PATH`, the receipt is written to `PATH`
+and stdout stays empty. Relative `--out` paths resolve against the workspace. The
+destination must resolve inside the workspace (symlinks are resolved first), and a
+workspace must be explicit (`--workspace`) or come from `capstan.toml`; an escaping
+path or unresolved workspace is exit `2` and nothing is written.
+
+**Exit codes.** `0` all recorded checks pass (and a recorded gate is `approved`); `1`
+any recorded check fails or an included gate is not approved (the receipt is still
+printed or written); `2` usage/config/git error (no receipt).
+
 ## Configuration: `capstan.toml`
 
 ### Location and parsing
@@ -614,17 +788,22 @@ The gate exists so a person decides; the command only reads. Wire its exit code
 3. Built-in defaults when no config file exists (the workspace is then unknown
    unless `--workspace` is given).
 
-A config file that exists must contain at least one of `[tracker]` or `[secrets]`:
+For `check`, `diff-guard`, and `receipt`, a supplied `--workspace` is treated as
+the config root: with no `--config`, `<workspace>/capstan.toml` is loaded when
+present (instead of the current directory's file). `secrets` keeps its original
+resolution.
+
+A config file that exists must contain at least one known table:
 
 ```text
-<source> has no [tracker] or [secrets] table
+<source> has no [tracker] or [secrets] table and no [check] table
 ```
 
-Only two top-level tables are known. Anything else — including the retired v1
+Only three top-level tables are known. Anything else — including the retired v1
 `[loop]` table — is refused rather than ignored:
 
 ```text
-<source>: unknown table(s): loop; known tables are tracker, secrets
+<source>: unknown table(s): loop; known tables are tracker, secrets, check
 ```
 
 `[tracker.states]` is a nested table inside `[tracker]`, not a top-level table.
@@ -634,6 +813,7 @@ Unknown keys in a known table are also refused, listing the known keys (see
 ```text
 <source>: unknown key(s) in [tracker]: <keys>; known keys are owner, number, repo, field, label, states
 <source>: unknown key(s) in [secrets]: <keys>; known keys are provider, tier, file, key, token_file, project_id, server_url
+<source>: unknown key(s) in [check]: <keys>; known keys are protected_paths, max_changed_lines, max_deleted_lines, required_commands, risky_paths, dependency_files
 ```
 
 ### `[tracker]`
@@ -699,6 +879,34 @@ A bad `server_url`: `server_url must be a URL, got '<value>'`. `~` is expanded f
 `~/...` value is joined under the workspace). The `sops-age` secrets file must
 stay inside the workspace; `key` and `token_file` are not workspace-relative.
 
+### `[check]`
+
+Optional pre-merge guardrail rules for `check`, `diff-guard`, and `receipt`. The
+table may stand alone or be omitted; without it the defaults below apply.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `protected_paths` | array of strings | `[]` | paths `check` must never see touched |
+| `max_changed_lines` | non-negative integer | `0` (off) | ceiling on total added + deleted lines |
+| `max_deleted_lines` | non-negative integer | `0` (off) | ceiling on deleted lines |
+| `required_commands` | array of strings | `[]` | commands `check` runs with `sh -c` in the workspace |
+| `risky_paths` | array of strings | `.github/workflows/**`, `**/auth/**`, `**/*secret*`, `capstan.toml` | paths that make `diff-guard` high risk when touched |
+| `dependency_files` | array of strings | `pyproject.toml`, `package.json`, `requirements*.txt`, `Cargo.toml`, `go.mod` | manifests whose added dependency entries make `diff-guard` high risk |
+
+Validation: `[check]` must be a table; unknown keys are refused; every list entry
+must be a non-empty single-line string; limits must be non-negative integers
+(booleans are rejected). `[check]` alone is a valid config file.
+
+```toml
+[check]
+protected_paths = ["secrets/**", "capstan.toml"]
+max_changed_lines = 200
+max_deleted_lines = 50
+required_commands = ["python3 -m unittest"]
+risky_paths = [".github/workflows/**", "**/auth/**", "**/*secret*", "capstan.toml"]
+dependency_files = ["pyproject.toml", "package.json", "requirements*.txt", "Cargo.toml", "go.mod"]
+```
+
 ### Complete example
 
 ```toml
@@ -719,11 +927,17 @@ done = "Done"
 provider = "sops-age"
 file = "secrets.enc.yaml"
 key = "~/.capstan/age.key"
+
+[check]
+protected_paths = ["secrets/**", "capstan.toml"]
+max_changed_lines = 200
+max_deleted_lines = 50
+required_commands = ["python3 -m unittest"]
 ```
 
 For Bitwarden, use `provider = "bitwarden"` and optionally `project_id` /
 `server_url`; for the plaintext fallback, use `provider = "env-file"` (or
-`tier = 0`).
+`tier = 0`). The `[check]` table is optional; omit it to keep the defaults.
 
 ## Composite GitHub Action
 
@@ -742,34 +956,44 @@ wrapper; it uses the workflow's Python 3 and its own bundled `capstan/` package.
 
 | Input | Required | Default | Meaning |
 |---|---|---|---|
-| `mode` | yes (default `gate`) | `gate` | `gate` or `scan` |
+| `mode` | yes (default `gate`) | `gate` | `gate`, `scan`, `check`, or `diff-guard` |
 | `issue` | no (required for `mode: gate`) | empty | issue number whose comments hold the decision |
-| `repo` | no | empty; effective default `${{ github.repository }}` | repository `owner/name` for `gate` |
+| `repo` | no | empty; effective default `${{ github.repository }}` | repository `owner/name` for `gate` and `diff-guard --issue` |
 | `owner` | no | empty; effective default is the repository owner | login whose `/approve` or `/decline` counts |
-| `path` | no | `.` | repository path to scan for `mode: scan` |
+| `path` | no | `.` | repository path to scan for `mode: scan`, or workspace path for `mode: check` and `mode: diff-guard` |
 | `strict` | no | `false` | `true` also scans `tests/` for `mode: scan` |
+| `base` | no | `origin/${{ github.base_ref || 'main' }}` | base ref for `mode: check` and `mode: diff-guard` |
 
 For `mode: gate`, the action calls
 `python3 -m capstan.cli gate --json [--issue N] [--repo R] [--owner O]`. It sets
 `--repo` from `repo` or `github.repository`, and passes `--issue`/`--owner` when
 non-empty. For `mode: scan`, it calls
-`python3 -m capstan.cli secrets --scan --json --workspace <path> [--strict]`. An
-unknown `mode` prints `capstan action: unknown mode '<mode>' (expected gate or
-scan)`, sets `status=error`, `decision=`, and exits `2`.
+`python3 -m capstan.cli secrets --scan --json --workspace <path> [--strict]`.
+For `mode: check`, it calls
+`python3 -m capstan.cli check --json --workspace <path> --base <base>`. For
+`mode: diff-guard`, it calls
+`python3 -m capstan.cli diff-guard --json --workspace <path> --base <base>`, and
+passes `--issue`/`--repo`/`--owner` when `issue` is non-empty. When the `base`
+input is empty, the script resolves `origin/${github.base_ref:-main}`. An unknown
+`mode` prints `capstan action: unknown mode '<mode>' (expected gate, scan, check
+or diff-guard)`, sets `status=error`, `decision=`, and exits `2`.
 
 ### Outputs
 
-| Output | `gate` | `scan` |
-|---|---|---|
-| `status` | `approved` \| `declined` \| `pending` \| `unauthorized` \| `error` | `clean` \| `findings` \| `error` |
-| `decision` | `approve` \| `decline` \| empty | empty |
+| Output | `gate` | `scan` / `check` | `diff-guard` |
+|---|---|---|---|
+| `status` | `approved` \| `declined` \| `pending` \| `unauthorized` \| `error` | `clean` \| `findings` \| `error` | `low` \| `high` \| `conflict` \| `error` |
+| `decision` | `approve` \| `decline` \| empty | empty | owner `approve` \| `decline` when the `issue` input is set, else empty |
 
 The step exits with the CLI exit code: for `gate`, `0` only on approved; for
-`scan`, `0` only on clean. The outputs are set even when the CLI exits non-zero,
-so a later `if: always()` step can read them; the outputs are written to
-`GITHUB_OUTPUT` as `status=<value>` and `decision=<value>`. For `scan`, the JSON
-`scan` list is mapped to `clean` (empty list) or `findings` (non-empty); a missing
-or unparseable JSON payload becomes `status=error`.
+`scan` and `check`, `0` only on clean; for `diff-guard`, `0` on `low` or a
+non-conflicting `high` cleared by owner `/approve`. The outputs are set even when
+the CLI exits non-zero, so a later `if: always()` step can read them; the outputs
+are written to `GITHUB_OUTPUT` as `status=<value>` and `decision=<value>`. For
+`scan`, the JSON `scan` list is mapped to `clean` (empty list) or `findings`
+(non-empty); for `check`, `findings` maps the same way; for `diff-guard`, `risk`
+becomes `status` and the gate decision (when present) becomes `decision`. A
+missing or unparseable JSON payload becomes `status=error`.
 
 ### Authentication and permissions
 
@@ -783,7 +1007,10 @@ permissions:
 ```
 
 `mode: scan` only needs `contents: read` plus `actions/checkout@v4` so the
-workspace's tracked files are present. `mode: gate` does not require a checkout:
+workspace's tracked files are present; so do `mode: check` and `mode: diff-guard`
+without `issue` (use `fetch-depth: 0` when the base ref is not otherwise fetched).
+`mode: diff-guard` with an `issue` reads issue comments and also needs
+`issues: read`. `mode: gate` does not require a checkout:
 the action supplies `--repo` (from the `repo` input or `github.repository`), and
 `--owner` when the `owner` input is set; with `owner` empty the CLI defaults to
 the repository owner. A `capstan.toml` in the working directory is still loaded
@@ -847,11 +1074,41 @@ jobs:
         run: echo "status=${{ steps.scan.outputs.status }}"
 ```
 
+### Example: pre-merge guardrails
+
+```yaml
+name: pre-merge-guardrails
+on: [pull_request]
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # base ref and history for merge-base / merge-tree
+      - id: check
+        uses: zankkas/capstan@v2
+        with:
+          mode: check
+      - id: guard
+        uses: zankkas/capstan@v2
+        with:
+          mode: diff-guard
+```
+
+Both steps inherit the base input default `origin/${{ github.base_ref || 'main' }}`.
+To let an owner `/approve` clear a non-conflicting high risk, add `issues: read` and
+pass `issue: ${{ github.event.pull_request.number }}` to the `diff-guard` step; a
+merge conflict still fails.
+
 ## Design rules
 
-- **Dry run first.** `--commit` is the only thing that writes; the four write paths
-  are `tracker --create`, `secrets --init`, `secrets --set`, and `secrets --install`.
-  Every committed write re-reads its target and reports whether it matches.
+- **Dry run first.** `--commit` is the only thing that writes repository/board state;
+  the four write paths are `tracker --create`, `secrets --init`, `secrets --set`, and
+  `secrets --install`. Every committed write re-reads its target and reports whether
+  it matches. `receipt --out` writes only its own audit artifact inside the workspace.
 - **Fail closed.** Missing host tools, a missing board field, an unknown config
   table or key, a malformed repo, or a missing named secret exits non-zero with the
   fix in the message.
@@ -863,9 +1120,12 @@ jobs:
   `sha256:<12 hex>` digests, never values. `--exec` passes only named secrets into a
   clean child env; `--scan` never prints a matched value.
 - **Explicit workspace for writes and `--exec`.** `--init`, `--set`, and `--exec`
-  need `--workspace DIR` or a resolved config root; only pure reads (`--scan`,
-  plain status) fall back to the current directory. Any write path escaping the
-  workspace is refused with a usage error.
+  need `--workspace DIR` or a resolved config root; `receipt --out` follows the same
+  rule; only pure reads (`--scan`, plain status) fall back to the current directory.
+  Any write path escaping the workspace is refused with a usage error.
+- **Guardrails are local and deterministic.** `check`, `diff-guard`, and `receipt` use
+  only git, the filesystem, and (with `--issue`) the existing `gh` gate read; no model
+  calls, network pushes, or worktree mutations.
 - **Clean scanner allowlist.** `capstan secrets --scan` and `.gitleaks.toml` share
   the same low-noise `tests/` allowlist, bypassed with `--strict`.
 - **A finding is not noise.** Commands that report findings exit non-zero on
@@ -891,7 +1151,7 @@ Additional checks:
 ```sh
 python3 -m capstan.cli secrets --scan          # repo secret-shape scan
 python3 -m capstan.cli preflight               # live host preflight
-python3 -m capstan.cli --help                  # the four commands
+python3 -m capstan.cli --help                  # the seven commands
 bin/capstan --help                             # clone entry point (same CLI)
 ```
 

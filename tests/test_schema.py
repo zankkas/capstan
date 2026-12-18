@@ -159,5 +159,70 @@ class SecretsProviders(unittest.TestCase):
         self.assertEqual(spec.provider_name, "env-file")
 
 
+class CheckConfig(unittest.TestCase):
+    def test_no_check_table_keeps_safe_defaults(self):
+        spec = parse({"owner": "example"})
+        self.assertEqual(spec.protected_paths, [])
+        self.assertEqual(spec.max_changed_lines, 0)
+        self.assertEqual(spec.max_deleted_lines, 0)
+        self.assertEqual(spec.required_commands, [])
+        self.assertEqual(spec.risky_paths, list(schema.DEFAULT_RISKY_PATHS))
+        self.assertEqual(spec.dependency_files, list(schema.DEFAULT_DEPENDENCY_FILES))
+
+    def test_check_table_parses_every_key(self):
+        spec = schema.parse({
+            "check": {
+                "protected_paths": ["secrets/**", "capstan.toml"],
+                "max_changed_lines": 120,
+                "max_deleted_lines": 40,
+                "required_commands": ["python3 -m unittest"],
+                "risky_paths": [".github/workflows/**"],
+                "dependency_files": ["pyproject.toml"],
+            }
+        })
+        self.assertEqual(spec.protected_paths, ["secrets/**", "capstan.toml"])
+        self.assertEqual(spec.max_changed_lines, 120)
+        self.assertEqual(spec.max_deleted_lines, 40)
+        self.assertEqual(spec.required_commands, ["python3 -m unittest"])
+        self.assertEqual(spec.risky_paths, [".github/workflows/**"])
+        self.assertEqual(spec.dependency_files, ["pyproject.toml"])
+        self.assertEqual(spec.check.max_changed_lines, 120)
+
+    def test_check_only_config_is_valid(self):
+        spec = schema.parse({"check": {"protected_paths": ["assets/**"]}})
+        self.assertEqual(spec.protected_paths, ["assets/**"])
+
+    def test_check_table_loads_from_a_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "capstan.toml"
+            cfg.write_text('[check]\nmax_changed_lines = 9\n')
+            spec = schema.load(cfg)
+            self.assertEqual(spec.max_changed_lines, 9)
+
+    def test_unknown_check_key_is_rejected(self):
+        with self.assertRaisesRegex(schema.SchemaError, "unknown key.*\\[check\\]"):
+            schema.parse({"check": {"protected_path": ["a"]}})
+
+    def test_loop_table_is_still_rejected_next_to_check(self):
+        with self.assertRaisesRegex(schema.SchemaError, "unknown table.*loop"):
+            schema.parse({"check": {}, "loop": {"workspace": "."}})
+
+    def test_check_lists_must_be_lists_of_non_empty_strings(self):
+        for value in ("secrets/**", ["ok", ""], ["ok", 3]):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(schema.SchemaError, "protected_paths"):
+                    schema.parse({"check": {"protected_paths": value}})
+
+    def test_check_limits_must_be_non_negative_integers(self):
+        for value in (-1, "10", True, 1.5):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(schema.SchemaError, "max_changed_lines"):
+                    schema.parse({"check": {"max_changed_lines": value}})
+
+    def test_check_table_must_be_a_table(self):
+        with self.assertRaisesRegex(schema.SchemaError, "\\[check\\] must be a table"):
+            schema.parse({"check": "on"})
+
+
 if __name__ == "__main__":
     unittest.main()

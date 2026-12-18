@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ACTION = ROOT / "action.yml"
-INPUTS = ["mode", "issue", "repo", "owner", "path", "strict"]
+INPUTS = ["mode", "issue", "repo", "owner", "path", "strict", "base"]
 OUTPUTS = ["status", "decision"]
 
 
@@ -78,9 +78,10 @@ class Structure(unittest.TestCase):
         self.assertRegex(branding, r'icon:\s*"?shield"?')
         self.assertRegex(branding, r'color:\s*"?blue"?')
 
-    def test_inputs_are_the_documented_six(self):
+    def test_inputs_are_the_documented_seven(self):
         found = re.findall(r"^  ([a-z_]+):\s*$", block(self.text, "inputs"), re.M)
         self.assertEqual(found, INPUTS)
+        self.assertIn("base:", block(self.text, "inputs"))
 
     def test_outputs_are_status_and_decision(self):
         found = re.findall(r"^  ([a-z_]+):\s*$", block(self.text, "outputs"), re.M)
@@ -93,7 +94,17 @@ class Structure(unittest.TestCase):
         inputs = block(self.text, "inputs")
         self.assertIn("gate", inputs)
         self.assertIn("scan", inputs)
+        self.assertIn("check", inputs)
+        self.assertIn("diff-guard", inputs)
         self.assertRegex(inputs, r'default:\s*"gate"')
+
+    def test_base_input_defaults_to_the_pr_base_or_main(self):
+        inputs = block(self.text, "inputs")
+        self.assertIn("origin/${{ github.base_ref || 'main' }}", inputs)
+        script = run_block(self.text)
+        self.assertIn('CAPSTAN_BASE', script)
+        self.assertIn('CAPSTAN_BASE_REF', script)
+        self.assertIn('base="origin/${CAPSTAN_BASE_REF:-main}"', script)
 
     def test_every_referenced_input_is_declared(self):
         declared = set(re.findall(r"^  ([a-z_]+):\s*$", block(self.text, "inputs"), re.M))
@@ -173,6 +184,45 @@ class Smoke(unittest.TestCase):
         binary.write_text(f'#!/bin/sh\ncat "{fixture}"\n')
         binary.chmod(0o755)
         return directory
+
+    def git_repo(self, base_files, changes):
+        """A real temp repo with a `main` base commit and a `feature` change commit."""
+        directory = tempfile.mkdtemp(prefix="capstan-action-git-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        repo = Path(directory) / "repo"
+        repo.mkdir()
+        env = os.environ.copy()
+        env.update({
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        })
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                           capture_output=True, text=True)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.com")
+        git("config", "commit.gpgsign", "false")
+        for name, text in base_files.items():
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        git("add", "-A")
+        git("commit", "-q", "-m", "base")
+        git("checkout", "-q", "-b", "feature")
+        for name, text in changes.items():
+            path = repo / name
+            if text is None:
+                path.unlink(missing_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        git("add", "-A")
+        git("commit", "-q", "-m", "feature change")
+        return repo
 
     # --- scan mode ---------------------------------------------------------
 
@@ -279,6 +329,72 @@ class Smoke(unittest.TestCase):
         self.assertEqual(outputs.get("status"), "error")
         self.assertEqual(outputs.get("decision"), "")
         self.assertIn("unknown mode", completed.stderr)
+
+    # --- check mode ---------------------------------------------------------
+
+    def test_check_clean_sets_clean_status_and_exits_zero(self):
+        repo = self.git_repo({"README.md": "hello\n"}, {"README.md": "hello\nworld\n"})
+        completed, outputs = self.run_action(
+            repo, {"CAPSTAN_MODE": "check", "CAPSTAN_PATH": ".",
+                   "CAPSTAN_BASE": "main", "CAPSTAN_STRICT": "false"})
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(outputs.get("status"), "clean")
+        self.assertEqual(outputs.get("decision"), "")
+
+    def test_check_finding_sets_findings_status_and_exits_one(self):
+        repo = self.git_repo(
+            {"capstan.toml": '[check]\nprotected_paths = ["secrets/**"]\n',
+             "README.md": "hello\n"},
+            {"secrets/key.txt": "value\n"},
+        )
+        completed, outputs = self.run_action(
+            repo, {"CAPSTAN_MODE": "check", "CAPSTAN_PATH": ".",
+                   "CAPSTAN_BASE": "main", "CAPSTAN_STRICT": "false"})
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        self.assertEqual(outputs.get("status"), "findings")
+        self.assertEqual(outputs.get("decision"), "")
+        self.assertIn("protected path touched", completed.stdout)
+        self.assertIn("secrets/key.txt", completed.stdout)
+
+    # --- diff-guard mode ----------------------------------------------------
+
+    def test_diff_guard_low_risk_sets_status_low_and_exits_zero(self):
+        repo = self.git_repo({"README.md": "one\n"}, {"README.md": "two\n"})
+        completed, outputs = self.run_action(
+            repo, {"CAPSTAN_MODE": "diff-guard", "CAPSTAN_PATH": ".",
+                   "CAPSTAN_BASE": "main", "CAPSTAN_STRICT": "false"})
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(outputs.get("status"), "low")
+        self.assertEqual(outputs.get("decision"), "")
+
+    def test_diff_guard_high_risk_sets_status_high_and_exits_one(self):
+        repo = self.git_repo(
+            {"README.md": "one\n"},
+            {"src/auth/login.py": "def login():\n    return True\n"},
+        )
+        completed, outputs = self.run_action(
+            repo, {"CAPSTAN_MODE": "diff-guard", "CAPSTAN_PATH": ".",
+                   "CAPSTAN_BASE": "main", "CAPSTAN_STRICT": "false"})
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
+        self.assertEqual(outputs.get("status"), "high")
+        self.assertEqual(outputs.get("decision"), "")
+        self.assertIn("requires owner /approve", completed.stdout)
+
+    def test_diff_guard_with_issue_routes_the_owner_decision(self):
+        repo = self.git_repo(
+            {"README.md": "one\n"},
+            {"src/auth/login.py": "def login():\n    return True\n"},
+        )
+        bin_dir = self.fake_gh([self.comment("me", "/approve")])
+        completed, outputs = self.run_action(
+            repo, {"CAPSTAN_MODE": "diff-guard", "CAPSTAN_PATH": ".",
+                   "CAPSTAN_BASE": "main", "CAPSTAN_ISSUE": "7",
+                   "CAPSTAN_REPO": "me/repo", "CAPSTAN_OWNER": "me"},
+            prepend_path=bin_dir,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(outputs.get("status"), "high")
+        self.assertEqual(outputs.get("decision"), "approve")
 
 
 if __name__ == "__main__":

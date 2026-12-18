@@ -50,3 +50,14 @@ key = "~/.capstan/age.key"      # age identity; `~` is expanded
 # token_file = "~/.capstan/bws.token"   # with provider = "bitwarden"
 # project_id = "<bitwarden-project-uuid>"
 # server_url = "https://vault.example.com"
+
+# Optional pre-merge guardrails for `capstan check`, `diff-guard`, and `receipt`.
+# Omit the table to keep every default (no protected paths or ceilings; default
+# risky paths and dependency manifests). Limits of 0 are disabled.
+[check]
+protected_paths = ["secrets/**", "capstan.toml"]
+max_changed_lines = 200
+max_deleted_lines = 50
+required_commands = ["python3 -m unittest"]
+# risky_paths = [".github/workflows/**", "**/auth/**", "**/*secret*", "capstan.toml"]
+# dependency_files = ["pyproject.toml", "package.json", "requirements*.txt", "Cargo.toml", "go.mod"]

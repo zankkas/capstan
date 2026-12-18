@@ -1,5 +1,5 @@
 name: "Capstan Agent Guardrails"
-description: "Runner-agnostic safety checks for AI coding agents: a GitHub-native human gate or a secret scan."
+description: "Runner-agnostic safety checks for AI coding agents: a GitHub-native human gate, a secret scan, invariant checks, or a pre-merge diff guard."
 author: "zankkas"
 branding:
   icon: "shield"
@@ -7,7 +7,7 @@ branding:
 
 inputs:
   mode:
-    description: "What to run: `gate` (read an issue's /approve or /decline decision) or `scan` (scan tracked files for secret-shaped strings)."
+    description: "What to run: `gate` (read an issue's /approve or /decline decision), `scan` (scan tracked files for secret-shaped strings), `check` (fail-closed [check] invariants against base), or `diff-guard` (merge-conflict and risk classifier)."
     required: true
     default: "gate"
   issue:
@@ -23,20 +23,24 @@ inputs:
     required: false
     default: ""
   path:
-    description: "Repository path to scan for `mode: scan` (default: the checked-out workspace)."
+    description: "Repository path to scan for `mode: scan`, or workspace path for `mode: check` and `mode: diff-guard` (default: the checked-out workspace)."
     required: false
     default: "."
   strict:
     description: "With `mode: scan`, also scan `tests/` (`true` or `false`)."
     required: false
     default: "false"
+  base:
+    description: "Base ref for `mode: check` and `mode: diff-guard` (default: `origin/<PR base branch>`, or `origin/main`)."
+    required: false
+    default: "origin/${{ github.base_ref || 'main' }}"
 
 outputs:
   status:
-    description: "`gate`: approved | declined | pending | unauthorized | error. `scan`: clean | findings | error."
+    description: "`gate`: approved | declined | pending | unauthorized | error. `scan`/`check`: clean | findings | error. `diff-guard`: low | high | conflict | error."
     value: ${{ steps.capstan.outputs.status }}
   decision:
-    description: "`gate`: approve | decline | empty. Empty for `scan`."
+    description: "`gate`: approve | decline | empty. `diff-guard`: owner decision when `issue` is set, else empty. Empty for `scan` and `check`."
     value: ${{ steps.capstan.outputs.decision }}
 
 runs:
@@ -53,11 +57,15 @@ runs:
         CAPSTAN_OWNER: ${{ inputs.owner }}
         CAPSTAN_PATH: ${{ inputs.path }}
         CAPSTAN_STRICT: ${{ inputs.strict }}
+        CAPSTAN_BASE: ${{ inputs.base }}
+        CAPSTAN_BASE_REF: ${{ github.base_ref }}
         CAPSTAN_DEFAULT_REPO: ${{ github.repository }}
         GH_TOKEN: ${{ github.token }}
       run: |
         set -uo pipefail
         mode="${CAPSTAN_MODE:-gate}"
+        base="${CAPSTAN_BASE:-}"
+        if [ -z "$base" ]; then base="origin/${CAPSTAN_BASE_REF:-main}"; fi
         out=""
         errfile="$(mktemp)"
         code=0
@@ -74,8 +82,22 @@ runs:
           if [ "${CAPSTAN_STRICT:-false}" = "true" ]; then args+=(--strict); fi
           out="$(python3 -m capstan.cli "${args[@]}" 2>"$errfile")"
           code=$?
+        elif [ "$mode" = "check" ]; then
+          args=(check --json --workspace "${CAPSTAN_PATH:-.}" --base "$base")
+          out="$(python3 -m capstan.cli "${args[@]}" 2>"$errfile")"
+          code=$?
+        elif [ "$mode" = "diff-guard" ]; then
+          args=(diff-guard --json --workspace "${CAPSTAN_PATH:-.}" --base "$base")
+          if [ -n "${CAPSTAN_ISSUE:-}" ]; then
+            args+=(--issue "$CAPSTAN_ISSUE")
+            repo="${CAPSTAN_REPO:-$CAPSTAN_DEFAULT_REPO}"
+            if [ -n "$repo" ]; then args+=(--repo "$repo"); fi
+            if [ -n "${CAPSTAN_OWNER:-}" ]; then args+=(--owner "$CAPSTAN_OWNER"); fi
+          fi
+          out="$(python3 -m capstan.cli "${args[@]}" 2>"$errfile")"
+          code=$?
         else
-          echo "capstan action: unknown mode '$mode' (expected gate or scan)" >&2
+          echo "capstan action: unknown mode '$mode' (expected gate, scan, check or diff-guard)" >&2
           rm -f "$errfile"
           echo "status=error" >> "$GITHUB_OUTPUT"
           echo "decision=" >> "$GITHUB_OUTPUT"
@@ -98,6 +120,19 @@ runs:
         elif "scan" in data:
             status = "clean" if not data["scan"] else "findings"
             decision = ""
+        elif mode == "check":
+            if not isinstance(data, dict) or "findings" not in data:
+                status = "error"
+            else:
+                status = "clean" if not data["findings"] else "findings"
+            decision = ""
+        elif mode == "diff-guard":
+            if not isinstance(data, dict) or not data.get("risk"):
+                status = "error"
+            else:
+                status = data["risk"]
+            gate = data.get("gate") if isinstance(data, dict) else None
+            decision = (gate or {}).get("decision") or "" if isinstance(gate, dict) else ""
         else:
             status = "error"
             decision = ""
